@@ -16,6 +16,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
   sets the old key fails validation and names the replacement. The `nox_storage_blob_*` gauges are replaced by
   `nox_storage_stored_bytes` and `nox_storage_fragmented_bytes`.
 - Wire formats and stored record encodings are unchanged; the golden stored-outbox vector decodes as before.
+- sled leaves the dependency graph, and with it RUSTSEC-2025-0057 (`fxhash`) and its exception. This build reads
+  only `nox.redb`: a `db_path` that still holds sled files, or an unfinished sled compaction, is refused at startup
+  and by `nox db` with the step to take (start rc.12 once to import it). Upgrade every node through rc.12 first.
 
 ## [0.4.0-rc.11] - 2026-10-26
 

@@ -924,17 +924,12 @@ impl NoxNode {
         ))
     }
 
-    /// Imports a sled database if one is present, then compacts `nox.redb`
-    /// before it is opened when it holds more than
+    /// Compacts `nox.redb` before it is opened when it holds more than
     /// `storage.compact_on_start_fragmented_bytes` free bytes. A failure is
     /// logged and startup continues; opening the database reports anything
-    /// that still blocks it.
+    /// that still blocks it (for example sled files from rc.11 or earlier).
     fn compact_on_start(config: &NoxConfig) {
         let path = std::path::Path::new(&config.db_path);
-        if let Err(e) = crate::infra::sled_import::import_if_present(path) {
-            error!(error = %e, "sled import failed");
-            return;
-        }
         match crate::infra::compaction::compact_store_if_fragmented(
             path,
             config.storage.compact_on_start_fragmented_bytes,

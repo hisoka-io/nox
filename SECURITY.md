@@ -56,14 +56,13 @@ documented reachability, and an enforced control.
 | Advisory | Reachability | Compensating control | Migration owner | Deadline |
 | --- | --- | --- | --- | --- |
 | `RUSTSEC-2025-0141` | Bincode v1 encodes the versioned mixnet wire; in nox-kps, `kps -> webrtc -> webrtc-dtls` (de)serialises local DTLS session state | Payload size/version limits and strict inner decoding are enforced; outer Sphinx padding has a dedicated zero-only decoder; nox-kps hands bincode no network input; wire bytes are pinned by golden vectors shared with the TypeScript SDK. The advisory covers every bincode release, so a drop-in upgrade does not clear it: the exit is a versioned wire format agreed with the SDK | protocol-wire, nox-kps | 2027-03-31 |
-| `RUSTSEC-2025-0057` | `sled 0.34 -> fxhash` in the node's local store | sled hashes only its internal page ids, log offsets and tree names with it, never stored keys | storage | 2026-12-31 |
 | `RUSTSEC-2024-0384` | libp2p runtime timing (`instant`) | Protocol expiry and money arithmetic use explicit chain or standard monotonic time, not this crate | networking | 2026-12-31 |
 | `RUSTSEC-2024-0436` | `libp2p -> netlink-packet-utils -> paste` proc macro | Build-time expansion only; no runtime input reaches the macro | networking | 2026-12-31 |
 | `RUSTSEC-2026-0387` | `k256 0.13 -> elliptic-curve 0.13 -> crypto-bigint 0.5.5` through Alloy's signer: secp256k1 scalar addition, subtraction and reduction when the node signs chain transactions and its handshake identity proof | Signing runs only inside the node process with deterministic RFC 6979 nonces; the advisory's leak needs a co-resident observer with cycle-level timing of that process; the fix ships with `k256 0.14` / `crypto-bigint >=0.7.6`, adopted as soon as the Ethereum signer stack moves to it | chain-signing | 2026-12-31 |
 | `RUSTSEC-2026-0441` | Informational (unmaintained) advisory for `pin-utils`, reached through `nix 0.26`: `libp2p-tcp -> if-watch -> rtnetlink`, and `webrtc-util 0.12` in nox-kps | `pin_mut!` is a compile-time pinning macro that expands to `core::pin` code; futures and hyper dropped it from the lockfile. The libp2p and kps webrtc updates remove the last path | networking, nox-kps | 2026-12-31 |
 
-Chain access runs on Alloy. Owners update libp2p and Reed-Solomon dependencies, replace sled as the node's local
-store, and move the v1 bincode wire to a versioned replacement before the recorded deadlines.
+Chain access runs on Alloy and the node's local store on redb. Owners update libp2p and Reed-Solomon
+dependencies and move the v1 bincode wire to a versioned replacement before the recorded deadlines.
 `scripts/check-rustsec-exceptions.sh` blocks expired advisory exceptions and warns 30 days ahead; a weekly
 scheduled run reports new advisories and upcoming deadlines without waiting for a push. Expired yanked-package entries fail review and must not be extended
 without a new security assessment.

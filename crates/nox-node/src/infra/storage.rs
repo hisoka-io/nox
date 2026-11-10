@@ -12,8 +12,8 @@
 //! freed by deletes and rewrites are reused by later writes; `nox db compact`
 //! (or startup compaction) also returns them to the filesystem.
 //!
-//! A `db_path` that still holds a sled 0.34 database is imported once at
-//! startup (see `infra::sled_import`).
+//! A `db_path` that still holds a sled 0.34 database (rc.11 and earlier) is
+//! refused; rc.12 imports it (see `infra::compaction::ensure_no_sled_database`).
 
 use alloy::primitives::U256;
 use async_trait::async_trait;
@@ -317,18 +317,17 @@ pub struct NodeStore {
 }
 
 impl NodeStore {
-    /// Opens (or creates) `<path>/nox.redb`, importing a sled database found
-    /// in `path` first.
+    /// Opens (or creates) `<path>/nox.redb`. Refuses a `path` that still
+    /// holds sled files.
     pub fn new<P: AsRef<Path>>(path: P) -> Result<Self, InfrastructureError> {
         let path = path.as_ref();
-        crate::infra::compaction::ensure_no_interrupted_compaction(path)?;
         std::fs::create_dir_all(path).map_err(|error| {
             database_error(
                 &format!("create database directory {}", path.display()),
                 error,
             )
         })?;
-        crate::infra::sled_import::import_if_present(path)?;
+        crate::infra::compaction::ensure_no_sled_database(path)?;
         let file = path.join(DATABASE_FILE);
         let db = Database::create(&file)
             .map_err(|error| database_error(&format!("open database {}", file.display()), error))?;
