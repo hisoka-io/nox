@@ -1843,4 +1843,58 @@ mod paid_control_flow_tests {
         assert_eq!(settlement.fee_asset, fee_asset);
         assert_eq!(settlement.exit_fee, U256::from(77));
     }
+
+    fn settlement_log_with_action_success(
+        request: &nox_core::PaidTransactionRequestV2,
+        exit: Address,
+        fee_asset: Address,
+        action_success: u8,
+    ) -> Log {
+        let mut data = vec![0_u8; 224];
+        data[..32].copy_from_slice(fee_asset.into_word().as_slice());
+        data[32..64].copy_from_slice(&U256::from(77).to_be_bytes::<32>());
+        data[64..96].copy_from_slice(&U256::from(23).to_be_bytes::<32>());
+        data[127] = 1;
+        data[159] = action_success;
+        unmined_log(
+            Address::from_slice(&request.entry_point),
+            vec![
+                keccak256(PAID_EXECUTION_SETTLED_SIGNATURE),
+                B256::from(request.execution_id),
+                B256::with_last_byte(1),
+                exit.into_word(),
+            ],
+            Bytes::from(data),
+        )
+    }
+
+    #[test]
+    fn entry_point_settlement_accepts_failed_action() {
+        let request = paid_v2_request();
+        let exit = Address::with_last_byte(9);
+        let fee_asset = Address::with_last_byte(10);
+        let log = settlement_log_with_action_success(&request, exit, fee_asset, 0);
+
+        assert_eq!(
+            parse_paid_v2_settlement(&request, exit, &[log]),
+            Ok(PaidV2Settlement {
+                fee_asset,
+                exit_fee: U256::from(77),
+            }),
+        );
+    }
+
+    #[test]
+    fn entry_point_settlement_rejects_non_boolean_action_success() {
+        let request = paid_v2_request();
+        let exit = Address::with_last_byte(9);
+        let fee_asset = Address::with_last_byte(10);
+        for action_success in [2_u8, 0xff] {
+            let log = settlement_log_with_action_success(&request, exit, fee_asset, action_success);
+            assert_eq!(
+                parse_paid_v2_settlement(&request, exit, &[log]),
+                Err(nox_core::PaidTransactionRejectionCodeV2::MalformedRequest),
+            );
+        }
+    }
 }
