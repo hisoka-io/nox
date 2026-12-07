@@ -681,6 +681,41 @@ mod tests {
         ));
     }
 
+    /// Parity bytes are part of the wire: the TypeScript client rebuilds the same
+    /// GF(2^8) matrix to decode them. Pinned with the crate's default features and
+    /// checked again without them.
+    #[test]
+    fn test_parity_bytes_match_pinned_vector() {
+        let data_shards: Vec<Vec<u8>> = (0..4_u32)
+            .map(|shard| {
+                (0..24_u32)
+                    .map(|i| ((shard * 24 + i) * 37 + 11) as u8)
+                    .collect()
+            })
+            .collect();
+        let parity = encode_parity_shards(&data_shards, 3).unwrap();
+        let parity_hex: Vec<String> = parity.iter().map(hex::encode).collect();
+        assert_eq!(parity_hex, PINNED_PARITY, "{parity_hex:?}");
+
+        let original: Vec<u8> = data_shards.concat();
+        let mut shards: Vec<Option<Vec<u8>>> = data_shards
+            .iter()
+            .chain(parity.iter())
+            .map(|s| Some(s.clone()))
+            .collect();
+        shards[0] = None;
+        shards[2] = None;
+        shards[5] = None;
+        let recovered = decode_shards(&mut shards, 4, original.len() as u64).unwrap();
+        assert_eq!(recovered, original);
+    }
+
+    const PINNED_PARITY: [&str; 3] = [
+        "255e522ecbb97d205d0c2911ba78c4580f7c16c37bc16d0a",
+        "ad0697a6431cf5a80584a1691ff02600877e6e4bf323e582",
+        "d553653edbee4dd0501c393ced4887551fdf3bb34b827d1a",
+    ];
+
     #[test]
     fn test_large_data_shard_count_fast_path_bounded() {
         let mut shards: Vec<Option<Vec<u8>>> = vec![Some(vec![3u8; 2]); 9_500];
