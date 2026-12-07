@@ -958,7 +958,7 @@ impl NoxNode {
     /// Compacts `nox.redb` before it is opened when it holds more than
     /// `storage.compact_on_start_fragmented_bytes` free bytes. A failure is
     /// logged and startup continues; opening the database reports anything
-    /// that still blocks it (for example sled files from rc.11 or earlier).
+    /// that still blocks it (for example sled files from rc.12 or earlier).
     fn compact_on_start(config: &NoxConfig) {
         let path = std::path::Path::new(&config.db_path);
         match crate::infra::compaction::compact_store_if_fragmented(

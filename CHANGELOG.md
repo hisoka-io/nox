@@ -5,8 +5,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- The node reads only `nox.redb`. A `db_path` that still holds sled files (rc.12 and earlier) or an unfinished sled
+  compaction is refused at startup and by `nox db`, with the step to take: start rc.13 or rc.14 once on it. Nodes on
+  rc.13 or rc.14 need no data step, in either direction.
+
 ### Security
 
+- sled leaves the dependency graph, and with it RUSTSEC-2025-0057 (`fxhash`) and its exception.
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), snow 0.9.7 (RUSTSEC-2026-0626) and pin-project-lite 0.2.19 (yanked 0.2.16).
 - curve25519-dalek RUSTSEC-2026-0620 carries a dated exception to 2027-03-31 ([SECURITY.md](SECURITY.md)).
 

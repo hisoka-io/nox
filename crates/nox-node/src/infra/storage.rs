@@ -12,8 +12,8 @@
 //! freed by deletes and rewrites are reused by later writes; `nox db compact`
 //! (or startup compaction) also returns them to the filesystem.
 //!
-//! A `db_path` that still holds a sled 0.34 database (rc.11 and earlier) is
-//! refused; rc.12 imports it (see `infra::compaction::ensure_no_sled_database`).
+//! A `db_path` that still holds a sled 0.34 database (rc.12 and earlier) is
+//! refused; rc.13 and rc.14 import it (see `infra::compaction::ensure_no_sled_database`).
 
 use alloy::primitives::U256;
 use async_trait::async_trait;

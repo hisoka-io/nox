@@ -5,7 +5,7 @@
 //! filesystem after a large prune ([`compact_store`]).
 //!
 //! This release does not read sled. A `db_path` that still holds sled files
-//! (rc.11 and earlier) or the marker of an unfinished sled compaction is
+//! (rc.12 and earlier) or the marker of an unfinished sled compaction is
 //! refused with the steps to take ([`ensure_no_sled_database`]).
 
 use std::fs;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use nox_core::traits::InfrastructureError;
 
-/// Present in `db_path` while a sled compaction swap (rc.11 and earlier) was
+/// Present in `db_path` while a sled compaction swap (rc.12 and earlier) was
 /// under way.
 pub const COMPACTION_MARKER: &str = "NOX_COMPACTION_IN_PROGRESS";
 
@@ -94,16 +94,16 @@ pub(crate) fn sled_entries(dir: &Path) -> Result<Vec<String>, InfrastructureErro
     Ok(names)
 }
 
-/// Refuses a `db_path` this release cannot read: sled files from rc.11 or
-/// earlier, or an unfinished sled compaction. rc.12 imports sled databases
-/// into `nox.redb` and finishes interrupted compactions; nothing here moves
-/// or deletes a file.
+/// Refuses a `db_path` this release cannot read: sled files from rc.12 or
+/// earlier, or an unfinished sled compaction. rc.13 and rc.14 import sled
+/// databases into `nox.redb` and finish interrupted compactions; nothing here
+/// moves or deletes a file.
 pub fn ensure_no_sled_database(db_path: &Path) -> Result<(), InfrastructureError> {
     if db_path.join(COMPACTION_MARKER).exists() {
         return Err(InfrastructureError::Database(format!(
             "database at {} has an unfinished sled compaction ({COMPACTION_MARKER} present); \
-             run `nox db compact` from rc.12 with the same db_path to finish it and import the \
-             database, then start this release",
+             run `nox db compact` from rc.13 or rc.14 with the same db_path to finish it and \
+             import the database, then start this release",
             db_path.display()
         )));
     }
@@ -115,13 +115,14 @@ pub fn ensure_no_sled_database(db_path: &Path) -> Result<(), InfrastructureError
     let next_step = if redb_present {
         "nox.redb is already there, so these are files left behind or restored after an \
          import: move them out of db_path (into a backup directory) if nox.redb holds the \
-         current data, or move nox.redb out and start rc.12 once to import them again"
+         current data, or move nox.redb out and start rc.13 or rc.14 once to import them \
+         again"
     } else {
-        "start rc.12 once with this db_path; it imports the sled database into nox.redb and \
-         keeps the sled files in a backup directory"
+        "start rc.13 or rc.14 once with this db_path; it imports the sled database into \
+         nox.redb and keeps the sled files in a backup directory"
     };
     Err(InfrastructureError::Database(format!(
-        "database at {} holds sled files ({}) from rc.11 or earlier, which this release does \
+        "database at {} holds sled files ({}) from rc.12 or earlier, which this release does \
          not read; {next_step}",
         db_path.display(),
         sled_files.join(", ")
@@ -293,7 +294,7 @@ mod tests {
         std::fs::write(dir.path().join("bloom.bin"), b"bloom").unwrap();
         let error = ensure_no_sled_database(dir.path()).unwrap_err().to_string();
         assert!(error.contains("conf, db"), "{error}");
-        assert!(error.contains("start rc.12 once"), "{error}");
+        assert!(error.contains("start rc.13 or rc.14 once"), "{error}");
         assert!(matches!(
             compact_store(dir.path()),
             Err(CompactionError::Legacy(_))
@@ -306,6 +307,22 @@ mod tests {
         for name in ["conf", "db", "bloom.bin"] {
             assert!(dir.path().join(name).exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn node_store_refuses_sled_files_without_creating_nox_redb() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("conf"), b"sled conf").unwrap();
+        std::fs::write(dir.path().join("db"), b"sled db").unwrap();
+        let error = match crate::infra::storage::NodeStore::new(dir.path()) {
+            Ok(_) => panic!("a db_path with sled files and no nox.redb must be refused"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("start rc.13 or rc.14 once"), "{error}");
+        assert!(!dir
+            .path()
+            .join(crate::infra::storage::DATABASE_FILE)
+            .exists());
     }
 
     #[test]

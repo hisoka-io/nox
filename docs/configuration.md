@@ -254,9 +254,9 @@ credentials appear in logs or labels. A refused request gets an error reply with
 ### `[storage]`
 
 The node database is one redb file, `<db_path>/nox.redb`. A `db_path` that still holds a
-sled database (rc.11 and earlier) is refused at startup with the next step: start rc.12 once on
-that `db_path` to import it. rc.12 keeps the sled files in `<db_path>/sled-backup-<unix>/`;
-delete that directory once the node runs well.
+sled database (rc.12 and earlier) is refused at startup with the next step: start rc.13 or rc.14
+once on that `db_path` to import it. Those releases keep the sled files in
+`<db_path>/sled-backup-<unix>/`; delete that directory once the node runs well.
 
 A maintenance pass runs at startup and then every `maintenance_interval_secs`. It slims and
 deletes records the node never reads again and updates `nox_storage_records{tree,kind}`,
