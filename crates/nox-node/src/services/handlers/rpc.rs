@@ -1204,6 +1204,7 @@ mod tests {
                 .get()
         };
         assert_eq!(count("blocked"), 3);
+        assert_eq!(metrics.rpc_ssrf_blocks_total.get(), 3);
         assert_eq!(count("rate_limited"), 0, "refused URLs spent no token");
 
         // The host's single token is still there: the first allowed request spends it.
