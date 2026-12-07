@@ -59,8 +59,8 @@ async fn spawn_manager() -> (
     (mgr, bus, cancel, dir)
 }
 
-/// Polls `cond` until it holds; fails the test after 10 s. Each topology write is a durable
-/// database commit, so a slow runner can take far longer than a fixed sleep allows.
+/// Polls `cond` until it holds; fails the test after 10 s. Event handling includes database
+/// commits, so a slow runner can take far longer than a fixed sleep allows.
 async fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let polled = tokio::time::timeout(Duration::from_secs(10), async {
         while !cond() {
@@ -188,7 +188,7 @@ async fn test_topology_hydrate_from_snapshot() {
         2,
     ))
     .expect("publish");
-    // The event must be applied before the snapshot, or it would land on top of it.
+    // The in-memory update must land before the snapshot, or it would land on top of it.
     wait_for("registration applied", || {
         mgr.lookup_by_address("0xOLDADDR00000000000000000000000000000000")
             .is_some()
