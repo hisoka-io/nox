@@ -49,10 +49,26 @@ async fn spawn_manager() -> (
 
     let mgr_clone = mgr.clone();
     tokio::spawn(async move { mgr_clone.run().await });
-
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // The manager subscribes inside `run`; events published before that are lost.
+    wait_for("topology manager subscribed", || {
+        bus.publish(NoxEvent::NodeStarted { timestamp: 0 })
+            .is_ok_and(|receivers| receivers > 0)
+    })
+    .await;
 
     (mgr, bus, cancel, dir)
+}
+
+/// Polls `cond` until it holds; fails the test after 10 s. Each topology write is a durable
+/// database commit, so a slow runner can take far longer than a fixed sleep allows.
+async fn wait_for(what: &str, cond: impl Fn() -> bool) {
+    let polled = tokio::time::timeout(Duration::from_secs(10), async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(polled.is_ok(), "timed out waiting for: {what}");
 }
 
 /// Registering a node makes it visible in `get_nodes_in_layer` and `lookup_by_address`.
@@ -67,16 +83,14 @@ async fn test_topology_registration_adds_node() {
     ))
     .expect("publish");
 
-    // Give the manager time to process
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    assert_eq!(mgr.get_nodes_in_layer(0).len(), 1);
-    assert_eq!(mgr.get_nodes_in_layer(1).len(), 1);
-    assert_eq!(mgr.get_nodes_in_layer(2).len(), 1);
-    assert_eq!(mgr.get_all_nodes().len(), 1);
-
-    let by_addr = mgr.lookup_by_address("0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa");
-    assert!(by_addr.is_some());
+    wait_for("registration applied", || {
+        (0..3).all(|layer| mgr.get_nodes_in_layer(layer).len() == 1)
+            && mgr.get_all_nodes().len() == 1
+            && mgr
+                .lookup_by_address("0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa")
+                .is_some()
+    })
+    .await;
 
     cancel.cancel();
 }
@@ -90,24 +104,21 @@ async fn test_topology_removal_clears_node() {
 
     bus.publish(registration_event(addr, 2))
         .expect("publish register");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    assert_eq!(mgr.get_nodes_in_layer(0).len(), 1);
-    assert_eq!(mgr.get_nodes_in_layer(1).len(), 1);
-    assert_eq!(mgr.get_nodes_in_layer(2).len(), 1);
+    wait_for("registration applied", || {
+        (0..3).all(|layer| mgr.get_nodes_in_layer(layer).len() == 1)
+            && mgr.lookup_by_address(addr).is_some()
+    })
+    .await;
 
     bus.publish(NoxEvent::RelayerRemoved {
         address: addr.to_string(),
     })
     .expect("publish remove");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    assert!(mgr.get_nodes_in_layer(0).is_empty());
-    assert!(mgr.get_nodes_in_layer(1).is_empty());
-    assert!(mgr.get_nodes_in_layer(2).is_empty());
-
-    let by_addr = mgr.lookup_by_address(addr);
-    assert!(by_addr.is_none());
+    wait_for("removal applied", || {
+        (0..3).all(|layer| mgr.get_nodes_in_layer(layer).is_empty())
+            && mgr.lookup_by_address(addr).is_none()
+    })
+    .await;
 
     cancel.cancel();
 }
@@ -122,19 +133,20 @@ async fn test_topology_fingerprint_self_inverse() {
     let addr = "0xCcCcCcCcCcCcCcCcCcCcCcCcCcCcCcCcCcCcCcCc";
 
     bus.publish(registration_event(addr, 2)).expect("publish");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let after_register = mgr.get_current_fingerprint();
-
-    assert_ne!(initial_fp, after_register);
+    wait_for("registration changes the fingerprint", || {
+        mgr.lookup_by_address(addr).is_some() && mgr.get_current_fingerprint() != initial_fp
+    })
+    .await;
 
     bus.publish(NoxEvent::RelayerRemoved {
         address: addr.to_string(),
     })
     .expect("remove");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let after_removal = mgr.get_current_fingerprint();
-
-    assert_eq!(initial_fp, after_removal, "XOR self-inverse violated");
+    // XOR is self-inverse: removal must restore the initial fingerprint.
+    wait_for("removal restores the initial fingerprint", || {
+        mgr.lookup_by_address(addr).is_none() && mgr.get_current_fingerprint() == initial_fp
+    })
+    .await;
 
     cancel.cancel();
 }
@@ -176,7 +188,12 @@ async fn test_topology_hydrate_from_snapshot() {
         2,
     ))
     .expect("publish");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The event must be applied before the snapshot, or it would land on top of it.
+    wait_for("registration applied", || {
+        mgr.lookup_by_address("0xOLDADDR00000000000000000000000000000000")
+            .is_some()
+    })
+    .await;
 
     let snapshot: Vec<RelayerNode> = vec![
         {
