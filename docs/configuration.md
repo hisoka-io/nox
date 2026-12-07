@@ -101,6 +101,7 @@ Three reputation tiers: Unknown, Trusted, Penalized.
 | `burst_penalized` / `rate_penalized` | 10 / 25 | Penalized peers |
 | `violations_before_disconnect` | `5` | Strikes before disconnect |
 | `trust_promotion_time_secs` | `3600` | Time to promote to trusted |
+| `inactive_peer_ttl_secs` | `600` | Idle time before a peer's limiter state is dropped; peers with recent violations keep it |
 
 ### `[network.connection_filter]`
 
@@ -117,7 +118,7 @@ Three reputation tiers: Unknown, Trusted, Penalized.
 | `replay_window` | `3600` | Replay filter rotation window (seconds) |
 | `bloom_capacity` | `100000` | Replay filter capacity per window |
 | `bloom_persist_interval_secs` | `60` | How often the replay filter is written to disk while it changes (also written on rotation and graceful shutdown; `0` = only those) |
-| `mix_delay_ms` | `500.0` | Average Poisson delay (ms) |
+| `mix_delay_ms` | `500.0` | Average Poisson delay per hop (ms). The Hisoka testnet fleet runs `40.0`, the value in the run-nox templates; benchmarks and the paper also use evaluation settings such as 100 |
 | `cover_traffic_rate` | `0.05` | Loop cover packets/sec |
 | `drop_traffic_rate` | `0.05` | Drop cover packets/sec |
 | `cover_loop_timeout_secs` | `60` | A loop cover packet not back within this time counts as lost |
@@ -150,6 +151,21 @@ Each upstream origin gets a client pinned to the addresses its host resolves
 to. Every address must pass the SSRF check; the client is reused while the
 host keeps resolving to addresses it was pinned to.
 
+### `[chain_rpc]`
+
+Limits for every JSON-RPC client the node opens: the operator's `eth_rpc_url` (chain observer, registry sync,
+paid execution, the exit's RPC proxy) and the RPC and broadcast URLs that clients name at an exit.
+
+| Field | Default | Description |
+|---|---|---|
+| `request_timeout_secs` | `30` | Whole-request timeout of a chain RPC call, from connect until the last reply byte. A call over it fails as a timeout |
+| `max_response_bytes` | `16777216` | Largest reply read from `eth_rpc_url` (16 MiB) |
+| `client_url_max_response_bytes` | `4194304` | Largest reply read from an RPC or broadcast URL named by a client (4 MiB) |
+
+Reply bodies are read in chunks and reading stops at the limit. A client whose URL hits a limit gets
+`upstream RPC reply exceeds the exit's size limit` or `upstream RPC request timed out`. All three values must be at
+least 1. The 15 s proxy timeouts of the exit's RPC and broadcast services still apply on top.
+
 ### `[ingress]`
 
 | Field | Default | Description |
@@ -160,6 +176,7 @@ host keeps resolving to addresses it was pinned to.
 | `claim_retain_grace_ms` | `20000` | How long a reply returned by a retaining claim stays re-claimable after its first claim (claim protocol v2, [claim-api.md](claim-api.md)) |
 | `claim_wait_max_ms` | `20000` | Longest claim long-poll honoured; 0 answers claims at once |
 | `claim_wait_max_concurrent` | `256` | Claims that may long-poll at once |
+| `ws_max_subscriptions` | `65536` | Reply IDs one WebSocket connection may subscribe to; further IDs are ignored |
 
 ### `[exit_workers]` (exit node)
 
@@ -217,6 +234,22 @@ exit relays TLS records between it and one upstream host. Destinations follow
 | `max_write_bytes` | `4259840` | Largest write in one request. A tunnel takes its next write once the upstream has read the previous one |
 | `max_surbs_per_exchange` | `32` | SURBs used from one request |
 | `session_queue` | `8` | Requests waiting per tunnel |
+
+### `[exit_limits]` (exit node)
+
+Rate limits per destination host and per payment credential, on top of the exit-wide limits above. One
+per-destination limit covers HTTP proxy requests, tunnel opens, and RPC and broadcast requests to a URL the
+client names (the exit's own provider is limited by its own rate). The per-credential limit covers paid quote
+requests and keys on the payment adapter and payment id, before any RPC, price or signing work. Keys are held
+only as a keyed hash; refusals are counted in `nox_exit_rate_limited_total{scope,service}`, and neither hosts nor
+credentials appear in logs or labels. A refused request gets an error reply with the limit and a retry time
+(`429` on the HTTP proxy, `RateLimited` on tunnels, `QuoteCapacityExceeded` marked retryable on quotes).
+
+| Field | Default | Description |
+|---|---|---|
+| `destination_per_sec` / `destination_burst` | 20 / 200 | Token bucket per destination host. 0 disables it |
+| `credential_per_min` / `credential_burst` | 12 / 12 | Token bucket per payment credential for paid quotes. 0 disables it |
+| `max_tracked` | `65536` | Keys held per limit. A key whose bucket has refilled is dropped (`nox_exit_rate_limit_tracked{scope}`); when the table is full of keys still refilling, a new key passes untracked and is counted in `nox_exit_rate_limit_untracked_total{scope}` |
 
 ### `[storage]`
 

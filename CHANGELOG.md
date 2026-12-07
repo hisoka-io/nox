@@ -5,20 +5,97 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+## [0.4.0-rc.14] - 2026-11-22
+
 ### Upgrade notes
 
+- Upgrade one node at a time; configuration files from rc.13 load as they are. The Sphinx wire, fragment, FEC and
+  SURB formats and the stored record encodings stay as in rc.13; nodes on this build and rc.6 to rc.13 nodes,
+  nox-kps relays and published clients interoperate. rc.13 and rc.14 read the same `nox.redb`.
+- New optional sections with defaults: `[exit_limits]` and `[chain_rpc]` (see docs/configuration.md).
+- `nox_peers_connected_total{type="established"}` now counts each peer once, not each connection, and
+  `nox_peers_disconnected_total` carries a `reason` label. Panels comparing these counters across the upgrade show
+  a step.
+
+### Security
+
+- quinn-udp 0.5.16 in nox-kps (RUSTSEC-2026-0538) and url 2.5.9 (RUSTSEC-2026-0592).
+- The libp2p-gossipsub advisories RUSTSEC-2026-0534 to 0537 carry dated exceptions to 2026-12-19 until the libp2p 0.57 upgrade ([SECURITY.md](SECURITY.md)).
+- The pin-utils exception (RUSTSEC-2026-0441) runs to 2027-03-31 and clears when `if-watch` or `webrtc-util` moves to nix 0.29.
+
+### Changed
+
+- Sphinx packet and SURB builders fill the final hop's unused routing bytes with random bytes instead of zeros, so
+  the final hop cannot read the path length from where the filler starts. Nodes read the same bytes as before, so the
+  wire format is unchanged and packets from older and newer clients interoperate.
+- Every chain RPC client has a whole-request timeout and reads reply bodies up to a byte limit, set in the new
+  `[chain_rpc]` section (`request_timeout_secs` 30, `max_response_bytes` 16 MiB for `eth_rpc_url`,
+  `client_url_max_response_bytes` 4 MiB for RPC and broadcast URLs named by a client). Clients get
+  `upstream RPC request timed out` or `upstream RPC reply exceeds the exit's size limit` when one applies.
+  `nox_core::chain_rpc` provider builders take a `ChainRpcLimits`.
+- Peer link counters count each peer once and label why this node closed a link.
+- Node startup checks `benchmark_mode_active()`, so builds without `dev-node` always take the chain exit path.
+
+### Added
+
+- `build_multi_hop_packet_with_rng`, `Surb::new_with_rng` and `Surb::new_v2_with_rng` take the RNG to draw from.
+  The `zero-fill-builder` feature of nox-crypto keeps the zero-padding builders for compatibility tests. Golden
+  vectors for both fills are in `crates/nox-crypto/tests/vectors/`.
+- Exit rate limits per destination host (HTTP proxy, tunnel opens, client-named RPC and broadcast URLs) and per
+  payment credential of a paid quote (repeated quotes for one payment), in `[exit_limits]`, with
+  `nox_exit_rate_limited_total{scope,service}`, `nox_exit_rate_limit_tracked{scope}` and
+  `nox_exit_rate_limit_untracked_total{scope}`. Defaults sit well above testnet traffic.
+- [docs/exit-policy.md](docs/exit-policy.md): what an exit relays and refuses, its limits and how to report abuse.
+
+## [0.4.0-rc.13] - 2026-11-11
+
+### Upgrade notes
+
+- Upgrade one node at a time. The Sphinx wire, fragment, FEC and SURB formats stay as in rc.12; nodes on this build
+  and rc.6 to rc.12 nodes, nox-kps relays and published clients interoperate.
 - The node database moves from sled to redb (`<db_path>/nox.redb`). The first start imports the sled database,
   verifies every record, and moves the sled files to `<db_path>/sled-backup-<unix>/`. Rolling back to an older
   release needs `nox.redb` moved out of `db_path` and those files moved back (records written after the upgrade
   are then lost). A start that finds sled files next to `nox.redb` with different records stops and names both ways out,
-  instead of keeping the older copy.
+  instead of keeping the older copy. Keep the pre-upgrade data snapshot until the node has run cleanly.
 - `[storage] compact_on_start_blob_bytes` is replaced by `compact_on_start_fragmented_bytes`; a config that still
   sets the old key fails validation and names the replacement. The `nox_storage_blob_*` gauges are replaced by
   `nox_storage_stored_bytes` and `nox_storage_fragmented_bytes`.
-- Wire formats and stored record encodings are unchanged; the golden stored-outbox vector decodes as before.
-- sled leaves the dependency graph, and with it RUSTSEC-2025-0057 (`fxhash`) and its exception. This build reads
-  only `nox.redb`: a `db_path` that still holds sled files, or an unfinished sled compaction, is refused at startup
-  and by `nox db` with the step to take (start rc.12 once to import it). Upgrade every node through rc.12 first.
+- New optional keys with defaults: `network.rate_limit.inactive_peer_ttl_secs` (600) and
+  `ingress.ws_max_subscriptions` (65536). Other configuration files load as they are.
+- Stored record encodings are unchanged; the golden stored-outbox vector decodes as before.
+
+### Added
+
+- `/metrics/json` reports `latencyP50`, `latencyP95` and `latencyP99`: loop cover round-trip time in milliseconds,
+  estimated from the `nox_cover_loop_rtt_seconds` buckets (present once a loop has returned).
+- `nox_replay_bloom_fill_ratio` gauge, and `nox_replay_bloom_rotations_total` now counts rotations.
+- `nox_crypto::sphinx::MAX_PATH_HOPS` (4): the packet and reply-block builders return an error for longer paths.
+- Rust client: `MixnetClientConfig::allow_short_paths` (off by default).
+
+### Changed
+
+- Node store on redb, with the one-time sled import described above.
+- Mix delays keep sub-millisecond precision; the mix queue releases them on its millisecond timer tick.
+- Rust client route selection returns `NoRoute` unless it finds three distinct keys (entry, mix, exit), and uses
+  relays for the entry and mix slots whenever relays are available. Cover traffic uses the same selection.
+- P2P rate-limiter state expires after the configured idle time and keeps peers with recent violations.
+- WebSocket reply subscriptions are capped per connection (`ingress.ws_max_subscriptions`).
+- Exit destination checks also refuse IPv6 site-local addresses (fec0::/10).
+- Dependency update: rustix 1.1.6 (RUSTSEC-2026-0486).
+
+## [0.4.0-rc.12] - 2026-11-10
+
+### Upgrade notes
+
+- Upgrade one node at a time; configuration files from rc.11 load as they are. Wire formats, configuration keys and
+  stored records are unchanged; nodes on this build and rc.6 to rc.11 nodes interoperate.
+
+### Security
+
+- yamux 0.13.10 (remote panic on malformed frames; GHSA-vxx9-2994-q338, GHSA-4w32-2493-32g7).
+- Lockfile update moves futures and hyper off pin-utils, replaces the yanked keccak 0.1.5 and spin 0.9.8, and
+  picks up the openssl fixes (RUSTSEC-2026-0463, 0473 to 0479).
 
 ## [0.4.0-rc.11] - 2026-10-26
 

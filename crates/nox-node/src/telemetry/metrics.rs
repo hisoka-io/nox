@@ -4,8 +4,10 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::{exponential_buckets, Histogram};
 use prometheus_client::registry::Registry;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicI64, AtomicU64};
 use std::sync::Arc;
+
+use super::quantile::QuantileHistogram;
 
 /// Exit dispatch lanes, used as the `lane` label.
 pub const EXIT_LANES: [&str; 5] = ["paid", "quote", "proxy", "control", "tunnel"];
@@ -84,6 +86,7 @@ pub struct MetricsService {
     pub p2p_outbound_dropped_total: Family<Vec<(String, String)>, Counter>,
     pub replay_checks_total: Family<Vec<(String, String)>, Counter>,
     pub replay_bloom_rotations_total: Counter,
+    pub replay_bloom_fill_ratio: Gauge<f64, AtomicU64>,
     pub event_bus_lag_total: Counter,
     pub event_bus_events_total: Family<Vec<(String, String)>, Counter>,
     pub event_bus_publish_errors_total: Family<Vec<(String, String)>, Counter>,
@@ -129,7 +132,7 @@ pub struct MetricsService {
     pub cover_loop_returned_total: Family<Vec<(String, String)>, Counter>,
     pub cover_loop_lost_total: Family<Vec<(String, String)>, Counter>,
     pub cover_loop_outcomes_total: Family<Vec<(String, String)>, Counter>,
-    pub cover_loop_rtt_seconds: Histogram,
+    pub cover_loop_rtt_seconds: QuantileHistogram,
     pub p2p_admission_total: Family<Vec<(String, String)>, Counter>,
     pub topology_reconcile_total: Family<Vec<(String, String)>, Counter>,
     pub topology_membership_verified: Gauge<i64, AtomicI64>,
@@ -145,6 +148,13 @@ pub struct MetricsService {
     pub exit_reassembler_pending: Gauge<i64, AtomicI64>,
     pub tunnel_sessions_active: Gauge<i64, AtomicI64>,
     pub tunnel_opens_total: Family<Vec<(String, String)>, Counter>,
+    /// Exit requests refused by a per-destination or per-credential rate limit, by
+    /// `scope` and `service`. Never labelled with the destination or credential.
+    pub exit_rate_limited_total: Family<Vec<(String, String)>, Counter>,
+    /// New keys let through untracked because a rate-limit table was full, by `scope`.
+    pub exit_rate_limit_untracked_total: Family<Vec<(String, String)>, Counter>,
+    /// Keys held by a rate-limit table, by `scope`.
+    pub exit_rate_limit_tracked: Family<Vec<(String, String)>, Gauge<i64, AtomicI64>>,
     pub tunnel_exchanges_total: Family<Vec<(String, String)>, Counter>,
     pub tunnel_parts_total: Counter,
     pub tunnel_bytes_total: Family<Vec<(String, String)>, Counter>,
@@ -419,6 +429,13 @@ impl MetricsService {
             "nox_replay_bloom_rotations_total",
             "Bloom filter rotations in replay protection",
             replay_bloom_rotations_total.clone(),
+        );
+
+        let replay_bloom_fill_ratio = Gauge::<f64, AtomicU64>::default();
+        registry.register(
+            "nox_replay_bloom_fill_ratio",
+            "Share of set bits in the active replay filter",
+            replay_bloom_fill_ratio.clone(),
         );
 
         let event_bus_lag_total = Counter::default();
@@ -732,11 +749,11 @@ impl MetricsService {
             cover_loop_outcomes_total.clone(),
         );
 
-        let cover_loop_rtt_seconds = Histogram::new(exponential_buckets(0.05, 2.0, 12));
+        let cover_loop_rtt_seconds = QuantileHistogram::new(exponential_buckets(0.05, 2.0, 12));
         registry.register(
             "nox_cover_loop_rtt_seconds",
             "Round-trip time of returned loop cover packets",
-            cover_loop_rtt_seconds.clone(),
+            cover_loop_rtt_seconds.histogram(),
         );
 
         let p2p_admission_total = Family::<Vec<(String, String)>, Counter>::default();
@@ -891,6 +908,25 @@ impl MetricsService {
             "TLS tunnel opens, by result (opened or the reject code)",
             tunnel_opens_total.clone(),
         );
+        let exit_rate_limited_total = Family::<Vec<(String, String)>, Counter>::default();
+        registry.register(
+            "nox_exit_rate_limited",
+            "Exit requests refused by a per-destination or per-credential rate limit, by scope and service",
+            exit_rate_limited_total.clone(),
+        );
+        let exit_rate_limit_untracked_total = Family::<Vec<(String, String)>, Counter>::default();
+        registry.register(
+            "nox_exit_rate_limit_untracked",
+            "New keys let through untracked because a rate-limit table was full, by scope",
+            exit_rate_limit_untracked_total.clone(),
+        );
+        let exit_rate_limit_tracked =
+            Family::<Vec<(String, String)>, Gauge<i64, AtomicI64>>::default();
+        registry.register(
+            "nox_exit_rate_limit_tracked",
+            "Keys held by an exit rate-limit table, by scope",
+            exit_rate_limit_tracked.clone(),
+        );
         let tunnel_exchanges_total = Family::<Vec<(String, String)>, Counter>::default();
         registry.register(
             "nox_tunnel_exchanges",
@@ -962,6 +998,7 @@ impl MetricsService {
             p2p_outbound_dropped_total,
             replay_checks_total,
             replay_bloom_rotations_total,
+            replay_bloom_fill_ratio,
             event_bus_lag_total,
             event_bus_events_total,
             event_bus_publish_errors_total,
@@ -1020,6 +1057,9 @@ impl MetricsService {
             exit_reassembler_pending,
             tunnel_sessions_active,
             tunnel_opens_total,
+            exit_rate_limited_total,
+            exit_rate_limit_untracked_total,
+            exit_rate_limit_tracked,
             tunnel_exchanges_total,
             tunnel_parts_total,
             tunnel_bytes_total,
@@ -1508,6 +1548,18 @@ impl MetricsService {
             fc0(&self.event_bus_publish_errors_total).into(),
         );
 
+        // Loop cover round trip, in milliseconds, estimated from the
+        // `nox_cover_loop_rtt_seconds` buckets. Absent until a loop returns.
+        for (key, q) in [
+            ("latencyP50", 0.50),
+            ("latencyP95", 0.95),
+            ("latencyP99", 0.99),
+        ] {
+            if let Some(secs) = self.cover_loop_rtt_seconds.quantile(q) {
+                m.insert(key.into(), (secs * 1000.0).into());
+            }
+        }
+
         m.insert("uptimeSeconds".into(), self.uptime_seconds.get().into());
         m.insert("healthStatus".into(), self.health_status.get().into());
         m.insert(
@@ -1663,5 +1715,31 @@ mod tests {
             .iter()
             .filter(|key| key.starts_with("tunnel"))
             .all(|key| !key.contains("Bytes") && !key.contains("Parts")));
+    }
+
+    #[test]
+    fn json_reports_loop_rtt_percentiles_in_ms() {
+        let metrics = MetricsService::new();
+        let projection = metrics.to_json();
+        assert!(projection.get("latencyP50").is_none());
+
+        for _ in 0..90 {
+            metrics.cover_loop_rtt_seconds.observe(0.08);
+        }
+        for _ in 0..10 {
+            metrics.cover_loop_rtt_seconds.observe(0.3);
+        }
+        let projection = metrics.to_json();
+        let p50 = projection["latencyP50"].as_f64().expect("p50");
+        let p95 = projection["latencyP95"].as_f64().expect("p95");
+        let p99 = projection["latencyP99"].as_f64().expect("p99");
+        assert!((50.0..=100.0).contains(&p50), "p50 {p50}");
+        assert!((200.0..=400.0).contains(&p95), "p95 {p95}");
+        assert!(p95 <= p99 && p99 <= 400.0, "p99 {p99}");
+
+        let mut encoded = String::new();
+        prometheus_client::encoding::text::encode(&mut encoded, &metrics.get_registry().lock())
+            .expect("encode");
+        assert!(encoded.contains("nox_cover_loop_rtt_seconds_count 100"));
     }
 }

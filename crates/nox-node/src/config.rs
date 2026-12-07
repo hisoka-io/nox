@@ -98,6 +98,14 @@ pub struct RateLimitConfig {
     pub violations_before_disconnect: u32,
     pub violation_window_secs: u64,
     pub trust_promotion_time_secs: u64,
+    /// A peer's limiter state is dropped after this long without packets,
+    /// unless it holds violations inside `violation_window_secs`.
+    #[serde(default = "default_inactive_peer_ttl_secs")]
+    pub inactive_peer_ttl_secs: u64,
+}
+
+fn default_inactive_peer_ttl_secs() -> u64 {
+    600
 }
 
 impl Default for RateLimitConfig {
@@ -112,6 +120,7 @@ impl Default for RateLimitConfig {
             violations_before_disconnect: 5,
             violation_window_secs: 60,
             trust_promotion_time_secs: 3600,
+            inactive_peer_ttl_secs: default_inactive_peer_ttl_secs(),
         }
     }
 }
@@ -339,6 +348,8 @@ impl Default for RelayerConfig {
             replay_window: 3600,
             bloom_capacity: 100_000,
             bloom_persist_interval_secs: default_bloom_persist_interval_secs(),
+            // Reference default. The Hisoka testnet fleet sets 40 in its config
+            // (run-nox templates); the default stays at 500 for new deployments.
             mix_delay_ms: 500.0,
             cover_traffic_rate: 0.05,
             drop_traffic_rate: 0.05,
@@ -413,6 +424,70 @@ impl Default for HttpConfig {
     }
 }
 
+/// Default largest reply read from a client-named RPC or broadcast URL (4 MiB).
+pub const DEFAULT_CHAIN_RPC_CLIENT_URL_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Limits on the node's JSON-RPC clients: the operator's `eth_rpc_url` and the
+/// RPC and broadcast URLs that clients name at an exit.
+#[derive(Debug, Deserialize, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ChainRpcConfig {
+    /// Whole-request timeout of every chain RPC call, from connect until the
+    /// last reply byte.
+    pub request_timeout_secs: u64,
+    /// Largest reply body read from `eth_rpc_url`.
+    pub max_response_bytes: usize,
+    /// Largest reply body read from an RPC or broadcast URL named by a client.
+    pub client_url_max_response_bytes: usize,
+}
+
+impl Default for ChainRpcConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout_secs: nox_core::chain_rpc::DEFAULT_REQUEST_TIMEOUT.as_secs(),
+            max_response_bytes: nox_core::chain_rpc::DEFAULT_MAX_RESPONSE_BYTES,
+            client_url_max_response_bytes: DEFAULT_CHAIN_RPC_CLIENT_URL_MAX_RESPONSE_BYTES,
+        }
+    }
+}
+
+impl ChainRpcConfig {
+    /// Limits for the operator's `eth_rpc_url`.
+    #[must_use]
+    pub const fn operator_limits(&self) -> nox_core::chain_rpc::ChainRpcLimits {
+        nox_core::chain_rpc::ChainRpcLimits {
+            request_timeout: std::time::Duration::from_secs(self.request_timeout_secs),
+            max_response_bytes: self.max_response_bytes,
+        }
+    }
+
+    /// Limits for an RPC or broadcast URL named by a client.
+    #[must_use]
+    pub const fn client_url_limits(&self) -> nox_core::chain_rpc::ChainRpcLimits {
+        nox_core::chain_rpc::ChainRpcLimits {
+            request_timeout: std::time::Duration::from_secs(self.request_timeout_secs),
+            max_response_bytes: self.client_url_max_response_bytes,
+        }
+    }
+
+    #[must_use]
+    pub fn validation_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        if self.request_timeout_secs == 0 {
+            errors.push("chain_rpc.request_timeout_secs must be at least 1 (got: 0)".to_string());
+        }
+        if self.max_response_bytes == 0 {
+            errors.push("chain_rpc.max_response_bytes must be at least 1 (got: 0)".to_string());
+        }
+        if self.client_url_max_response_bytes == 0 {
+            errors.push(
+                "chain_rpc.client_url_max_response_bytes must be at least 1 (got: 0)".to_string(),
+            );
+        }
+        errors
+    }
+}
+
 /// Default sustained requests per second one client IP may send to the HTTP ingress.
 pub const DEFAULT_INGRESS_RATE_LIMIT_PER_SEC: u32 = 100;
 /// Default number of requests one client IP may send in a burst above the sustained rate.
@@ -443,6 +518,9 @@ pub struct IngressConfig {
     pub claim_wait_max_ms: u64,
     /// Claims that may long-poll at once; beyond it a claim answers at once.
     pub claim_wait_max_concurrent: usize,
+    /// Most reply IDs one WebSocket connection (`/api/v1/ws`) may subscribe
+    /// to; further IDs are ignored.
+    pub ws_max_subscriptions: usize,
 }
 
 /// Default for `ingress.claim_retain_grace_ms`.
@@ -462,6 +540,7 @@ impl Default for IngressConfig {
             claim_retain_grace_ms: DEFAULT_CLAIM_RETAIN_GRACE_MS,
             claim_wait_max_ms: crate::ingress::claim::DEFAULT_CLAIM_WAIT_MAX_MS,
             claim_wait_max_concurrent: crate::ingress::claim::DEFAULT_CLAIM_WAIT_MAX_CONCURRENT,
+            ws_max_subscriptions: crate::ingress::claim::DEFAULT_WS_MAX_SUBSCRIPTIONS,
         }
     }
 }
@@ -503,6 +582,9 @@ impl IngressConfig {
                 "ingress.claim_wait_max_concurrent must be at least 1 when ingress.claim_wait_max_ms is set"
                     .to_string(),
             );
+        }
+        if self.ws_max_subscriptions == 0 {
+            errors.push("ingress.ws_max_subscriptions must be at least 1".to_string());
         }
         for origin in &self.cors_allowed_origins {
             let is_http_origin = (origin.starts_with("https://") || origin.starts_with("http://"))
@@ -876,6 +958,86 @@ impl TunnelConfig {
     }
 }
 
+/// Default for `exit_limits.destination_per_sec`.
+pub const DEFAULT_EXIT_DESTINATION_PER_SEC: u32 = 20;
+/// Default for `exit_limits.destination_burst`.
+pub const DEFAULT_EXIT_DESTINATION_BURST: u32 = 200;
+/// Default for `exit_limits.credential_per_min`.
+pub const DEFAULT_EXIT_CREDENTIAL_PER_MIN: u32 = 12;
+/// Default for `exit_limits.credential_burst`.
+pub const DEFAULT_EXIT_CREDENTIAL_BURST: u32 = 12;
+/// Default for `exit_limits.max_tracked`.
+pub const DEFAULT_EXIT_LIMITS_MAX_TRACKED: usize = 65_536;
+
+/// Rate limits an exit applies per destination host and per payment credential, on top of
+/// the exit-wide lane and tunnel limits. Refusals are counted in
+/// `nox_exit_rate_limited_total{scope, service}`; destinations and credentials are never
+/// logged or used as labels.
+#[derive(Debug, Deserialize, Clone, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExitLimitsConfig {
+    /// Sustained requests per second to one destination host, HTTP proxy requests and
+    /// tunnel opens together. 0 disables the per-destination limit.
+    pub destination_per_sec: u32,
+    /// Requests to one destination host allowed in a burst above the sustained rate.
+    pub destination_burst: u32,
+    /// Sustained paid quote requests per minute for one payment credential (payment adapter
+    /// and payment id). 0 disables the per-credential limit.
+    pub credential_per_min: u32,
+    /// Paid quote requests for one payment credential allowed in a burst.
+    pub credential_burst: u32,
+    /// Most destinations, and separately most credentials, tracked at once. A key whose
+    /// bucket has refilled is dropped, so this bounds memory under many distinct keys.
+    pub max_tracked: usize,
+}
+
+impl Default for ExitLimitsConfig {
+    fn default() -> Self {
+        Self {
+            destination_per_sec: DEFAULT_EXIT_DESTINATION_PER_SEC,
+            destination_burst: DEFAULT_EXIT_DESTINATION_BURST,
+            credential_per_min: DEFAULT_EXIT_CREDENTIAL_PER_MIN,
+            credential_burst: DEFAULT_EXIT_CREDENTIAL_BURST,
+            max_tracked: DEFAULT_EXIT_LIMITS_MAX_TRACKED,
+        }
+    }
+}
+
+impl ExitLimitsConfig {
+    #[must_use]
+    pub fn validation_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (rate_name, rate, burst_name, burst) in [
+            (
+                "destination_per_sec",
+                self.destination_per_sec,
+                "destination_burst",
+                self.destination_burst,
+            ),
+            (
+                "credential_per_min",
+                self.credential_per_min,
+                "credential_burst",
+                self.credential_burst,
+            ),
+        ] {
+            if rate > 0 && burst == 0 {
+                errors.push(format!(
+                    "exit_limits.{burst_name} must be at least 1 when exit_limits.{rate_name} is set (got: 0)"
+                ));
+            }
+        }
+        let enabled = self.destination_per_sec > 0 || self.credential_per_min > 0;
+        if enabled && self.max_tracked == 0 {
+            errors.push(
+                "exit_limits.max_tracked must be at least 1 when a per-destination or per-credential limit is set (got: 0)"
+                    .to_string(),
+            );
+        }
+        errors
+    }
+}
+
 #[derive(Deserialize, Clone, Serialize)]
 pub struct NoxConfig {
     pub eth_rpc_url: String,
@@ -918,6 +1080,9 @@ pub struct NoxConfig {
 
     pub node_role: NodeRole,
     pub http: HttpConfig,
+    /// Timeout and reply size limits of every chain RPC client.
+    #[serde(default)]
+    pub chain_rpc: ChainRpcConfig,
     #[serde(default)]
     pub exit_workers: ExitWorkerConfig,
     /// Caps on partial responses waiting for more SURBs at an exit.
@@ -925,6 +1090,9 @@ pub struct NoxConfig {
     pub exit_replenishment: ReplenishmentConfig,
     #[serde(default)]
     pub tunnel: TunnelConfig,
+    /// Per-destination and per-credential rate limits at an exit.
+    #[serde(default)]
+    pub exit_limits: ExitLimitsConfig,
     /// Retention and maintenance of the node database.
     #[serde(default)]
     pub storage: StorageConfig,
@@ -1017,9 +1185,11 @@ impl std::fmt::Debug for NoxConfig {
             .field("benchmark_mode", &self.benchmark_mode)
             .field("node_role", &self.node_role)
             .field("http", &self.http)
+            .field("chain_rpc", &self.chain_rpc)
             .field("exit_workers", &self.exit_workers)
             .field("exit_replenishment", &self.exit_replenishment)
             .field("tunnel", &self.tunnel)
+            .field("exit_limits", &self.exit_limits)
             .field("storage", &self.storage)
             .field("block_poll_interval_secs", &self.block_poll_interval_secs)
             .field(
@@ -1104,9 +1274,11 @@ impl Default for NoxConfig {
             benchmark_mode: false,
             node_role: NodeRole::default(),
             http: HttpConfig::default(),
+            chain_rpc: ChainRpcConfig::default(),
             exit_workers: ExitWorkerConfig::default(),
             exit_replenishment: ReplenishmentConfig::default(),
             tunnel: TunnelConfig::default(),
+            exit_limits: ExitLimitsConfig::default(),
             storage: StorageConfig::default(),
 
             block_poll_interval_secs: 12,
@@ -1215,6 +1387,8 @@ impl NoxConfig {
         errors.extend(self.storage.validation_errors());
         errors.extend(self.exit_replenishment.validation_errors());
         errors.extend(self.tunnel.validation_errors());
+        errors.extend(self.exit_limits.validation_errors());
+        errors.extend(self.chain_rpc.validation_errors());
 
         if self.chain_id == 0 && !bench {
             errors.push("chain_id is 0 (must be set for production)".into());
@@ -1952,6 +2126,51 @@ mod tests {
     }
 
     #[test]
+    fn chain_rpc_defaults_overrides_and_zero_values() {
+        let defaults = ChainRpcConfig::default();
+        assert!(defaults.validation_errors().is_empty());
+        assert_eq!(
+            defaults.operator_limits(),
+            nox_core::chain_rpc::ChainRpcLimits::default()
+        );
+        assert_eq!(
+            defaults.client_url_limits().max_response_bytes,
+            DEFAULT_CHAIN_RPC_CLIENT_URL_MAX_RESPONSE_BYTES
+        );
+
+        let parsed: ChainRpcConfig = Config::builder()
+            .add_source(config::File::from_str(
+                "request_timeout_secs = 5\nclient_url_max_response_bytes = 65536",
+                config::FileFormat::Toml,
+            ))
+            .build()
+            .and_then(Config::try_deserialize)
+            .expect("chain_rpc section");
+        assert_eq!(
+            parsed.client_url_limits().request_timeout,
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(parsed.client_url_limits().max_response_bytes, 65536);
+        assert_eq!(
+            parsed.max_response_bytes,
+            nox_core::chain_rpc::DEFAULT_MAX_RESPONSE_BYTES
+        );
+
+        let zero = ChainRpcConfig {
+            request_timeout_secs: 0,
+            max_response_bytes: 0,
+            client_url_max_response_bytes: 0,
+        };
+        assert_eq!(zero.validation_errors().len(), 3);
+        let mut config = NoxConfig::default();
+        config.chain_rpc.request_timeout_secs = 0;
+        let errors = config.validate().unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("chain_rpc.request_timeout_secs")));
+    }
+
+    #[test]
     fn tunnel_config_validation() {
         assert!(TunnelConfig::default().validation_errors().is_empty());
         let cases: [(TunnelConfig, &str); 9] = [
@@ -2037,5 +2256,43 @@ mod tests {
         assert!(errors
             .iter()
             .any(|error| error.contains("tunnel.session_queue")));
+    }
+
+    #[test]
+    fn exit_limits_defaults_and_validation() {
+        let defaults = ExitLimitsConfig::default();
+        assert!(defaults.validation_errors().is_empty());
+        let parsed: ExitLimitsConfig =
+            serde_json::from_str(r#"{"destination_per_sec": 5}"#).expect("parses");
+        assert_eq!(parsed.destination_per_sec, 5);
+        assert_eq!(parsed.destination_burst, DEFAULT_EXIT_DESTINATION_BURST);
+
+        let disabled = ExitLimitsConfig {
+            destination_per_sec: 0,
+            destination_burst: 0,
+            credential_per_min: 0,
+            credential_burst: 0,
+            max_tracked: 0,
+        };
+        assert!(disabled.validation_errors().is_empty());
+
+        let errors = ExitLimitsConfig {
+            destination_burst: 0,
+            credential_burst: 0,
+            max_tracked: 0,
+            ..ExitLimitsConfig::default()
+        }
+        .validation_errors();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].starts_with("exit_limits.destination_burst must be at least 1"));
+        assert!(errors[1].starts_with("exit_limits.credential_burst must be at least 1"));
+        assert!(errors[2].starts_with("exit_limits.max_tracked must be at least 1"));
+
+        let mut config = NoxConfig::default();
+        config.exit_limits.destination_burst = 0;
+        let errors = config.validate().unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("exit_limits.destination_burst")));
     }
 }

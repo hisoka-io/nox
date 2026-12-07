@@ -176,6 +176,7 @@ rate_penalized = 25
 violations_before_disconnect = 5
 violation_window_secs = 60
 trust_promotion_time_secs = 3600  # 1 hour of good behavior
+inactive_peer_ttl_secs = 600      # forget idle peers without recent violations
 
 # Anti-Sybil subnet filtering
 [network.connection_filter]
@@ -194,6 +195,7 @@ replay_window = 3600              # Replay tag TTL in seconds
 # bloom_persist_interval_secs = 60  # Write the replay filter to disk this often while it changes
 
 # Poisson mix delay (ms). Higher = more anonymity, more latency.
+# 500 is the node default; the Hisoka testnet fleet runs 40 (run-nox templates).
 # Set to 0.0 to disable mixing (instant forwarding).
 mix_delay_ms = 500.0
 
@@ -229,6 +231,18 @@ max_response_bytes = 1048576      # 1 MB
 # max_cached_hosts = 256
 
 # ---
+# [chain_rpc] -- Chain RPC clients (eth_rpc_url and client-named RPC URLs)
+# ---
+
+[chain_rpc]
+# Whole-request timeout of every chain RPC call, from connect to the last byte.
+request_timeout_secs = 30
+# Largest reply read from eth_rpc_url.
+max_response_bytes = 16777216               # 16 MiB
+# Largest reply read from an RPC or broadcast URL named by a client (exit node).
+client_url_max_response_bytes = 4194304     # 4 MiB
+
+# ---
 # [ingress] -- Abuse controls for ingress_port (and CORS on metrics_port)
 # ---
 
@@ -251,6 +265,8 @@ claim_retain_grace_ms = 20000
 claim_wait_max_ms = 20000
 # Claims that may long-poll at once; beyond it a claim answers at once.
 claim_wait_max_concurrent = 256
+# Reply IDs one WebSocket connection may subscribe to; further IDs are ignored.
+ws_max_subscriptions = 65536
 
 # Exit dispatch lanes: each payload type has its own queue and concurrency limit.
 # Payloads beyond queue_capacity are dropped and counted in
@@ -296,6 +312,18 @@ max_total_buffered_bytes = 134217728 # 128 MiB across tunnels
 max_write_bytes = 4259840
 max_surbs_per_exchange = 32
 session_queue = 8
+
+# Rate limits an exit applies per destination host (HTTP proxy requests,
+# tunnel opens and client-named RPC and broadcast URLs together) and per
+# payment credential of a paid quote (payment adapter and payment id). Refusals
+# are counted in nox_exit_rate_limited_total{scope,service}; hosts and
+# credentials are never logged or used as labels. 0 disables a limit.
+[exit_limits]
+destination_per_sec = 20
+destination_burst = 200
+credential_per_min = 12
+credential_burst = 12
+max_tracked = 65536                  # per limit; refilled entries are dropped
 
 # Database maintenance: mined/failed transactions and finished quotes are
 # slimmed, then deleted after their retention. Records the node may still act
