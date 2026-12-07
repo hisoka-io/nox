@@ -190,17 +190,6 @@ impl HttpHandler {
             .port_or_known_default()
             .unwrap_or(if scheme == "https" { 443 } else { 80 });
 
-        if let Some(limiter) = &self.destination_limiter {
-            if let Err(refused) = limiter.check(&destination_key(host), "http") {
-                debug!(request_id = request_id, error = %refused, "HTTP request refused by the destination rate limit");
-                self.metrics
-                    .http_proxy_requests_total
-                    .get_or_create(&vec![("result".into(), "rate_limited".into())])
-                    .inc();
-                return self.pack_error_response(request_id, 429, &refused.to_string(), surbs);
-            }
-        }
-
         let resolved_ips = match security::resolve_hostname_all(host, port).await {
             Ok(ips) => ips,
             Err(e) => {
@@ -241,6 +230,18 @@ impl HttpHandler {
                 &format!("Domain not allowed: {host}"),
                 surbs,
             );
+        }
+
+        // Charged after every check above, so a refused request spends no token.
+        if let Some(limiter) = &self.destination_limiter {
+            if let Err(refused) = limiter.check(&destination_key(host), "http") {
+                debug!(request_id = request_id, error = %refused, "HTTP request refused by the destination rate limit");
+                self.metrics
+                    .http_proxy_requests_total
+                    .get_or_create(&vec![("result".into(), "rate_limited".into())])
+                    .inc();
+                return self.pack_error_response(request_id, 429, &refused.to_string(), surbs);
+            }
         }
 
         debug!(

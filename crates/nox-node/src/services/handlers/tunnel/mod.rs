@@ -389,7 +389,8 @@ impl TunnelHandler {
     }
 
     /// Limits tunnel opens per destination host with `limiter` (shared with the HTTP proxy).
-    /// It applies to new tunnels only; copies and later requests of an open tunnel pass.
+    /// An open is charged once its host, DNS and address checks pass. It applies to new
+    /// tunnels only; copies and later requests of an open tunnel pass.
     #[must_use]
     pub fn with_destination_limiter(mut self, limiter: Option<Arc<KeyedRateLimiter>>) -> Self {
         self.destination_limiter = limiter;
@@ -533,14 +534,6 @@ impl TunnelHandler {
                 exchange,
             ));
         };
-        if let Some(limiter) = &self.destination_limiter {
-            if let Err(refused) = limiter.check(&destination_key(&open.host), "tunnel") {
-                return Err((
-                    TunnelError::new(TunnelRejectCodeV1::RateLimited, refused.to_string()),
-                    exchange,
-                ));
-            }
-        }
         if !table.opens.try_take(now) {
             return Err((
                 TunnelError::new(TunnelRejectCodeV1::RateLimited, "tunnel open rate exceeded"),
@@ -595,6 +588,7 @@ impl TunnelHandler {
             opened: now,
             status,
             cancel,
+            destination_limiter: self.destination_limiter.clone(),
         };
         tokio::spawn(session.run(receiver));
         Ok(())
@@ -691,6 +685,7 @@ struct Session {
     opened: Instant,
     status: Arc<Status>,
     cancel: CancellationToken,
+    destination_limiter: Option<Arc<KeyedRateLimiter>>,
 }
 
 /// Upstream socket and the bytes waiting to be written to it.
@@ -809,6 +804,14 @@ impl Session {
                     "destination address is not allowed",
                 )
             })?;
+        }
+        // Charged after the host, DNS and address checks, so a refused open spends no token.
+        if let Some(limiter) = &self.destination_limiter {
+            limiter
+                .check(&destination_key(&self.host), "tunnel")
+                .map_err(|refused| {
+                    TunnelError::new(TunnelRejectCodeV1::RateLimited, refused.to_string())
+                })?;
         }
         let port = self.port;
         let attempt = async {
