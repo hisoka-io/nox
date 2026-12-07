@@ -5,6 +5,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), snow 0.9.7 (RUSTSEC-2026-0626) and pin-project-lite 0.2.19 (yanked 0.2.16).
+- curve25519-dalek RUSTSEC-2026-0620 carries a dated exception to 2027-03-31 ([SECURITY.md](SECURITY.md)).
+
 ## [0.4.0-rc.14] - 2026-11-22
 
 ### Upgrade notes
