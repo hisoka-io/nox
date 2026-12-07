@@ -20,6 +20,7 @@ ignore = [
     "RUSTSEC-2026-0536", # expires=2026-12-19 owner=networking
     "RUSTSEC-2026-0537", # expires=2026-12-19 owner=networking
     "RUSTSEC-2026-0543", # expires=2027-03-31 owner=nox-mixnet,nox-oracle,nox-sim
+    "RUSTSEC-2026-0620", # expires=2027-03-31 owner=nox-crypto,networking,nox-kps
 ]
 
 [licenses]
