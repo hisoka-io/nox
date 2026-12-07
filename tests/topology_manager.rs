@@ -9,7 +9,7 @@ use tempfile::TempDir;
 
 fn make_storage() -> (Arc<NodeStore>, TempDir) {
     let dir = TempDir::new().expect("tempdir");
-    let repo = Arc::new(NodeStore::new(dir.path()).expect("sled"));
+    let repo = Arc::new(NodeStore::new(dir.path()).expect("open NodeStore"));
     (repo, dir)
 }
 
