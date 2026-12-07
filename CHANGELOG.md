@@ -5,6 +5,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+### Changed
+
+- libp2p 0.57.1 (libp2p-gossipsub 0.50.1, libp2p-noise 0.47 with snow 0.10.3 and curve25519-dalek 5.1.0, yamux
+  0.14.1) clears RUSTSEC-2026-0534 to 0537 and their exceptions.
+
 ### Security
 
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), snow 0.9.7 (RUSTSEC-2026-0626) and pin-project-lite 0.2.19 (yanked 0.2.16).
