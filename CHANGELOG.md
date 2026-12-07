@@ -7,8 +7,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ### Changed
 
-- reed-solomon-erasure builds without its default features, so it no longer pulls in `parking_lot` 0.11 (one path to
-  RUSTSEC-2024-0384).
+- reed-solomon-erasure builds with default features off, which removes its `parking_lot` 0.11 path to
+  RUSTSEC-2024-0384.
 
 ### Security
 
