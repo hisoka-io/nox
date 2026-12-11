@@ -275,27 +275,6 @@ impl RpcHandler {
         };
 
         let result = if let Some(url) = rpc_url {
-            if let Some(refused) = self.destination_refusal(url) {
-                debug!(
-                    request_id = request_id,
-                    error = %refused,
-                    "User-supplied RPC URL refused by the destination rate limit"
-                );
-                self.metrics
-                    .rpc_requests_total
-                    .get_or_create(&vec![
-                        ("method".into(), self.method_label(method)),
-                        ("result".into(), "rate_limited".into()),
-                    ])
-                    .inc();
-                let response = RpcResponse {
-                    id: request_id,
-                    result: Err(refused.to_string()),
-                };
-                let response_bytes = bincode::serialize(&response)
-                    .map_err(|e| ServiceError::ProcessingFailed(e.to_string()))?;
-                return self.pack_and_return(request_id, &response_bytes, surbs);
-            }
             debug!(
                 request_id = request_id,
                 method = method,
@@ -329,6 +308,29 @@ impl RpcHandler {
                         return self.pack_and_return(request_id, &response_bytes, surbs);
                     }
                 };
+
+            // Charged after the SSRF check, so a refused URL spends no token.
+            if let Some(refused) = self.destination_refusal(url) {
+                debug!(
+                    request_id = request_id,
+                    error = %refused,
+                    "User-supplied RPC URL refused by the destination rate limit"
+                );
+                self.metrics
+                    .rpc_requests_total
+                    .get_or_create(&vec![
+                        ("method".into(), self.method_label(method)),
+                        ("result".into(), "rate_limited".into()),
+                    ])
+                    .inc();
+                let response = RpcResponse {
+                    id: request_id,
+                    result: Err(refused.to_string()),
+                };
+                let response_bytes = bincode::serialize(&response)
+                    .map_err(|e| ServiceError::ProcessingFailed(e.to_string()))?;
+                return self.pack_and_return(request_id, &response_bytes, surbs);
+            }
 
             // Pinned to the validated address with redirects disabled, so neither
             // DNS rebinding nor an upstream redirect can reach another host.
@@ -1170,6 +1172,48 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn ssrf_refused_urls_spend_no_destination_tokens() {
+        let metrics = MetricsService::new();
+        let limits = crate::config::ExitLimitsConfig {
+            destination_per_sec: 1,
+            destination_burst: 1,
+            ..crate::config::ExitLimitsConfig::default()
+        };
+        let limiter =
+            crate::services::exit_limits::KeyedRateLimiter::destination(&limits, &metrics);
+        let mut refusing =
+            simulation_handler(metrics.clone()).with_destination_limiter(limiter.clone());
+        refusing.allow_private_ips = false;
+        let allowing = simulation_handler(metrics.clone()).with_destination_limiter(limiter);
+        let url = "http://127.0.0.1:1/";
+        for index in 0..3_u64 {
+            let _ = refusing
+                .handle_rpc_request(index, "eth_chainId", b"[]", Some(url), Vec::new())
+                .await;
+        }
+        let count = |result: &str| {
+            metrics
+                .rpc_requests_total
+                .get_or_create(&vec![
+                    ("method".into(), "eth_chainId".into()),
+                    ("result".into(), result.into()),
+                ])
+                .get()
+        };
+        assert_eq!(count("blocked"), 3);
+        assert_eq!(metrics.rpc_ssrf_blocks_total.get(), 3);
+        assert_eq!(count("rate_limited"), 0, "refused URLs spent no token");
+
+        // The host's single token is still there: the first allowed request spends it.
+        for index in 3..5_u64 {
+            let _ = allowing
+                .handle_rpc_request(index, "eth_chainId", b"[]", Some(url), Vec::new())
+                .await;
+        }
+        assert_eq!(count("rate_limited"), 1);
     }
 }
 

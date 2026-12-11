@@ -239,11 +239,13 @@ exit relays TLS records between it and one upstream host. Destinations follow
 
 Rate limits per destination host and per payment credential, on top of the exit-wide limits above. One
 per-destination limit covers HTTP proxy requests, tunnel opens, and RPC and broadcast requests to a URL the
-client names (the exit's own provider is limited by its own rate). The per-credential limit covers paid quote
-requests and keys on the payment adapter and payment id, before any RPC, price or signing work. Keys are held
-only as a keyed hash; refusals are counted in `nox_exit_rate_limited_total{scope,service}`, and neither hosts nor
-credentials appear in logs or labels. A refused request gets an error reply with the limit and a retry time
-(`429` on the HTTP proxy, `RateLimited` on tunnels, `QuoteCapacityExceeded` marked retryable on quotes).
+client names (the exit's own provider is limited by its own rate). A request counts against it only after it
+passes the destination checks (the domain list and the address check after DNS), so a refused request spends no
+token. The per-credential limit covers paid quote requests and keys on the payment adapter and payment id,
+before any RPC, price or signing work. Keys are held only as a keyed hash; refusals are counted in
+`nox_exit_rate_limited_total{scope,service}`, and neither hosts nor credentials appear in logs or labels. A
+refused request gets an error reply with the limit and a retry time (`429` on the HTTP proxy, `RateLimited` on
+tunnels, `QuoteCapacityExceeded` marked retryable on quotes).
 
 | Field | Default | Description |
 |---|---|---|

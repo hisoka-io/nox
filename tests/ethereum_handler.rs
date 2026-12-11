@@ -244,6 +244,53 @@ async fn test_ethereum_handler_broadcast_custom_url_loopback_blocked() {
 }
 
 #[tokio::test]
+async fn broadcast_urls_refused_by_ssrf_spend_no_destination_tokens() {
+    use nox_node::config::ExitLimitsConfig;
+    use nox_node::services::exit_limits::{url_destination_key, KeyedRateLimiter};
+
+    let price_server = mock_price_server().await;
+    let rpc_server = MockServer::start().await; // binds 127.0.0.1:N
+    let metrics = MetricsService::new();
+    let limits = ExitLimitsConfig {
+        destination_per_sec: 1,
+        destination_burst: 1,
+        ..ExitLimitsConfig::default()
+    };
+    let limiter = KeyedRateLimiter::destination(&limits, &metrics);
+    let handler = make_handler(&price_server.uri())
+        .await
+        .with_destination_limiter(limiter.clone());
+
+    for index in 0..3 {
+        let error = handler
+            .handle_broadcast(
+                &format!("ssrf-{index}"),
+                vec![0x01u8; 100],
+                Some(rpc_server.uri()),
+                None,
+            )
+            .await
+            .expect_err("loopback URL refused");
+        assert!(error.to_string().contains("RPC URL blocked"), "{error}");
+    }
+    assert_eq!(
+        metrics
+            .exit_rate_limited_total
+            .get_or_create(&vec![
+                ("scope".into(), "destination".into()),
+                ("service".into(), "broadcast".into()),
+            ])
+            .get(),
+        0
+    );
+    // The host's single token is still there.
+    let limiter = limiter.expect("destination limit configured");
+    let key = url_destination_key(&rpc_server.uri()).expect("host");
+    assert!(limiter.check(&key, "broadcast").is_ok());
+    assert!(limiter.check(&key, "broadcast").is_err());
+}
+
+#[tokio::test]
 async fn test_ethereum_handler_from_config_invalid_address() {
     let price_server = mock_price_server().await;
     let executor = make_mock_chain_executor().await;

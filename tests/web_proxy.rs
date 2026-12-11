@@ -363,3 +363,78 @@ async fn http_requests_are_limited_per_destination() {
         "the refused request never reached upstream"
     );
 }
+
+#[tokio::test]
+async fn refused_requests_spend_no_destination_tokens() {
+    use nox_node::config::ExitLimitsConfig;
+    use nox_node::services::exit_limits::KeyedRateLimiter;
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/limited"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&mock_server)
+        .await;
+
+    let metrics = MetricsService::new();
+    let limits = ExitLimitsConfig {
+        destination_per_sec: 1,
+        destination_burst: 1,
+        ..ExitLimitsConfig::default()
+    };
+    let limiter = KeyedRateLimiter::destination(&limits, &metrics);
+    let handler = |config: HttpConfig| {
+        HttpHandler::new(
+            config,
+            Arc::new(ResponsePacker::new()),
+            Arc::new(TokioEventBus::new(100)),
+            metrics.clone(),
+        )
+        .with_destination_limiter(limiter.clone())
+    };
+    let ssrf_refused = handler(HttpConfig::default());
+    let not_listed = handler(HttpConfig {
+        allow_private_ips: true,
+        allowed_domains: Some(vec!["listed.example".to_string()]),
+        ..Default::default()
+    });
+    let allowed = handler(HttpConfig {
+        allow_private_ips: true,
+        ..Default::default()
+    });
+
+    let request = ServiceRequest::HttpRequest {
+        method: "GET".to_string(),
+        url: format!("{}/limited", mock_server.uri()),
+        headers: vec![],
+        body: vec![],
+    };
+    async fn send(handler: &HttpHandler, request_id: u64, request: &ServiceRequest) {
+        let surbs: Vec<Surb> = generate_test_surbs(2).into_iter().map(|(s, _)| s).collect();
+        handler
+            .handle_http_request(request_id, request, surbs)
+            .await
+            .expect("answered");
+    }
+    for request_id in 0..3_u64 {
+        send(&ssrf_refused, request_id, &request).await;
+        send(&not_listed, request_id + 10, &request).await;
+    }
+
+    let count = |result: &str| {
+        metrics
+            .http_proxy_requests_total
+            .get_or_create(&vec![("result".into(), result.into())])
+            .get()
+    };
+    assert_eq!(count("ssrf_blocked"), 3);
+    assert_eq!(count("rate_limited"), 0, "refused requests spent no token");
+
+    // The host's single token is still there: the first allowed request spends it.
+    send(&allowed, 20, &request).await;
+    send(&allowed, 21, &request).await;
+    assert_eq!(count("success"), 1);
+    assert_eq!(count("rate_limited"), 1);
+    let received = mock_server.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 1);
+}

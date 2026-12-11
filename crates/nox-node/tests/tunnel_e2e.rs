@@ -522,6 +522,82 @@ async fn opens_to_one_host_are_limited_per_destination() {
 }
 
 #[tokio::test]
+async fn refused_opens_spend_no_destination_tokens() {
+    let upstream = start_upstream(10).await;
+    let metrics = MetricsService::new();
+    let limits = ExitLimitsConfig {
+        destination_per_sec: 1,
+        destination_burst: 1,
+        ..ExitLimitsConfig::default()
+    };
+    let limiter = KeyedRateLimiter::destination(&limits, &metrics);
+    let exit_with = |allow_private_ips: bool, allowed_domains: Option<Vec<String>>| {
+        let bus = TokioEventBus::new(4_096);
+        let events = bus.subscribe();
+        let http = HttpConfig {
+            allow_private_ips,
+            allowed_domains,
+            ..HttpConfig::default()
+        };
+        let handler = TunnelHandler::new(
+            tunnel_config(upstream.port),
+            &http,
+            Arc::new(ResponsePacker::new()),
+            Arc::new(bus),
+            metrics.clone(),
+            CancellationToken::new(),
+        )
+        .with_destination_limiter(limiter.clone());
+        Exit { handler, events }
+    };
+
+    // Refused by the address check (localhost is private) and by the domain list.
+    let refusals = [
+        (false, None, TunnelRejectCodeV1::DestinationBlocked),
+        (
+            true,
+            Some(vec!["listed.example".to_string()]),
+            TunnelRejectCodeV1::HostNotAllowed,
+        ),
+    ];
+    for (allow_private_ips, allowed_domains, expected) in refusals {
+        let mut exit = exit_with(allow_private_ips, allowed_domains);
+        for _ in 0..2 {
+            let mut client = Client::new(&upstream.ca, HOST);
+            let hello = client.tls_out();
+            let (request, surbs) = client.request(Some(upstream.port), hello, 1);
+            exit.handler.handle(request, surbs);
+            assert_eq!(rejection(&client.reply(&mut exit).await), expected);
+        }
+    }
+    let limited = || {
+        metrics
+            .exit_rate_limited_total
+            .get_or_create(&vec![
+                ("scope".into(), "destination".into()),
+                ("service".into(), "tunnel".into()),
+            ])
+            .get()
+    };
+    assert_eq!(limited(), 0, "refused opens spent no token");
+
+    // The host's single token is still there: the first allowed open spends it.
+    let mut exit = exit_with(true, None);
+    let mut first = Client::new(&upstream.ca, HOST);
+    first.handshake(&mut exit, upstream.port).await;
+    let mut second = Client::new(&upstream.ca, HOST);
+    let hello = second.tls_out();
+    let (request, surbs) = second.request(Some(upstream.port), hello, 1);
+    exit.handler.handle(request, surbs);
+    assert_eq!(
+        rejection(&second.reply(&mut exit).await),
+        TunnelRejectCodeV1::RateLimited
+    );
+    assert_eq!(limited(), 1);
+    assert_eq!(exit.handler.sessions(), 1);
+}
+
+#[tokio::test]
 async fn flow_control_bounds_the_window_and_resumes_with_copies() {
     let body_len = 2 * 1024 * 1024;
     let upstream = start_upstream(body_len).await;

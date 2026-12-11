@@ -1080,15 +1080,6 @@ impl EthereumHandler {
         }
 
         let response_bytes = if let Some(ref url) = rpc_url {
-            if let (Some(limiter), Some(key)) = (
-                &self.destination_limiter,
-                crate::services::exit_limits::url_destination_key(url),
-            ) {
-                limiter.check(&key, "broadcast").map_err(|refused| {
-                    debug!(packet_id, error = %refused, "Broadcast refused by the destination rate limit");
-                    ServiceError::ProcessingFailed(refused.to_string())
-                })?;
-            }
             let (resolved_ip, validated_url) =
                 security::validate_url_ssrf(url, false).await.map_err(|e| {
                     debug!(
@@ -1098,6 +1089,16 @@ impl EthereumHandler {
                     );
                     ServiceError::ProcessingFailed(format!("RPC URL blocked: {e}"))
                 })?;
+            // Charged after the SSRF check, so a refused URL spends no token.
+            if let (Some(limiter), Some(key)) = (
+                &self.destination_limiter,
+                crate::services::exit_limits::url_destination_key(url),
+            ) {
+                limiter.check(&key, "broadcast").map_err(|refused| {
+                    debug!(packet_id, error = %refused, "Broadcast refused by the destination rate limit");
+                    ServiceError::ProcessingFailed(refused.to_string())
+                })?;
+            }
 
             // Pinned to the validated address with redirects disabled, so neither
             // DNS rebinding nor an upstream redirect can reach another host.

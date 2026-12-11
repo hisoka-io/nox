@@ -18,6 +18,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
   0.14.1) clears RUSTSEC-2026-0534 to 0537 and their exceptions.
 - reed-solomon-erasure builds with default features off. With sled gone and libp2p 0.57, `parking_lot` 0.11 and
   `instant` leave the dependency graph, which clears RUSTSEC-2024-0384 and its exception.
+- The per-destination exit limit counts a request only after it passes the destination checks (the domain list
+  and the address check after DNS), so a refused request spends no token.
 
 ## [0.4.0-rc.15] - 2026-12-08
 
