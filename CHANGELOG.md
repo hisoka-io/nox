@@ -5,11 +5,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+## [0.4.0-rc.16] - 2026-12-11
+
 ### Upgrade notes
 
+- Upgrade one node at a time; configuration files from rc.15 load as they are. The Sphinx wire, fragment, FEC and
+  SURB formats and the stored record encodings stay as in rc.15, and nodes on this build, rc.14 and rc.15 nodes,
+  nox-kps relays and published clients interoperate across the libp2p 0.57 move.
 - The node reads only `nox.redb`. A `db_path` that still holds sled files (rc.12 and earlier) or an unfinished sled
   compaction is refused at startup and by `nox db`, with the step to take: start rc.13 or rc.14 once on it. Nodes on
-  rc.13 or rc.14 need no data step, in either direction.
+  rc.13, rc.14 or rc.15 need no data step, in either direction.
 
 ### Changed
 
