@@ -16,8 +16,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 - sled leaves the dependency graph, and with it RUSTSEC-2025-0057 (`fxhash`) and its exception.
 - libp2p 0.57.1 (libp2p-gossipsub 0.50.1, libp2p-noise 0.47 with snow 0.10.3 and curve25519-dalek 5.1.0, yamux
   0.14.1) clears RUSTSEC-2026-0534 to 0537 and their exceptions.
-- reed-solomon-erasure builds with default features off, which removes its `parking_lot` 0.11 path to
-  RUSTSEC-2024-0384.
+- reed-solomon-erasure builds with default features off. With sled gone and libp2p 0.57, `parking_lot` 0.11 and
+  `instant` leave the dependency graph, which clears RUSTSEC-2024-0384 and its exception.
 
 ## [0.4.0-rc.15] - 2026-12-08
 
