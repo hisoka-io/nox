@@ -14,9 +14,9 @@ dev-node = []
 hop-metrics = ["nox-crypto/hop-metrics"]
 
 [dependencies]
-nox-core = { path = "../nox-core", version = "0.4.0-rc.14" }
+nox-core = { path = "../nox-core", version = "0.4.0-rc.15" }
 
-nox-crypto = { path = "../nox-crypto", version = "0.4.0-rc.14" }
+nox-crypto = { path = "../nox-crypto", version = "0.4.0-rc.15" }
 
 tokio = { version = "1.36", features = ["full", "tracing"] }
 futures = "0.3"
@@ -38,7 +38,7 @@ rand_distr = "0.4"
 x25519-dalek = { version = "2.0.0", features = ["static_secrets", "serde"] }
 zeroize = { workspace = true }
 alloy = { workspace = true }
-libp2p = { version = "0.53", features = ["tcp", "noise", "yamux", "gossipsub", "request-response", "identify", "ping", "macros", "tokio", "cbor"] }
+libp2p = { version = "0.57", features = ["tcp", "noise", "yamux", "gossipsub", "request-response", "identify", "ping", "macros", "tokio", "cbor"] }
 redb = "4.3"
 prometheus-client = "0.22"
 axum = { version = "0.7", features = ["ws"] }
