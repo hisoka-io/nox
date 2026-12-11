@@ -5,8 +5,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- The node reads only `nox.redb`. A `db_path` that still holds sled files (rc.12 and earlier) or an unfinished sled
+  compaction is refused at startup and by `nox db`, with the step to take: start rc.13 or rc.14 once on it. Nodes on
+  rc.13 or rc.14 need no data step, in either direction.
+
 ### Changed
 
+- sled leaves the dependency graph, and with it RUSTSEC-2025-0057 (`fxhash`) and its exception.
 - libp2p 0.57.1 (libp2p-gossipsub 0.50.1, libp2p-noise 0.47 with snow 0.10.3 and curve25519-dalek 5.1.0, yamux
   0.14.1) clears RUSTSEC-2026-0534 to 0537 and their exceptions.
 
