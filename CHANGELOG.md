@@ -5,10 +5,19 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+## [0.4.0-rc.15] - 2026-12-08
+
+### Upgrade notes
+
+- Security release on top of rc.14: dependency updates only. Upgrade one node at a time; configuration files, the
+  Sphinx wire, fragment, FEC and SURB formats and the stored record encodings stay as in rc.14, and rc.14 nodes,
+  nox-kps relays and published clients interoperate.
+
 ### Security
 
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), snow 0.9.7 (RUSTSEC-2026-0626) and pin-project-lite 0.2.19 (yanked 0.2.16).
 - curve25519-dalek RUSTSEC-2026-0620 carries a dated exception to 2027-03-31 ([SECURITY.md](SECURITY.md)).
+- The paste exception (RUSTSEC-2024-0436) runs to 2027-06-30 and the crypto-bigint exception (RUSTSEC-2026-0387) to 2027-03-31 ([SECURITY.md](SECURITY.md)).
 
 ## [0.4.0-rc.14] - 2026-11-22
 
