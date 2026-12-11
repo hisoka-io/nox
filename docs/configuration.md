@@ -256,11 +256,9 @@ tunnels, `QuoteCapacityExceeded` marked retryable on quotes).
 ### `[storage]`
 
 The node database is one redb file, `<db_path>/nox.redb`. A `db_path` that still holds a
-sled database (rc.11 and earlier) is imported once at startup: every record is copied, compared,
-and the sled files are moved into `<db_path>/sled-backup-<unix>/`. Delete that directory once the
-node runs well. To start an older release from that data, stop the node, move `nox.redb` out of
-`db_path` and move the backup's files back into `db_path`; records written since the upgrade are
-then lost, and the next upgrade imports the sled database again.
+sled database (rc.12 and earlier) is refused at startup with the next step: start rc.13 or rc.14
+once on that `db_path` to import it. Those releases keep the sled files in
+`<db_path>/sled-backup-<unix>/`; delete that directory once the node runs well.
 
 A maintenance pass runs at startup and then every `maintenance_interval_secs`. It slims and
 deletes records the node never reads again and updates `nox_storage_records{tree,kind}`,

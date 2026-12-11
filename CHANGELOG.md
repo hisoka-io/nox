@@ -5,15 +5,35 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- The node reads only `nox.redb`. A `db_path` that still holds sled files (rc.12 and earlier) or an unfinished sled
+  compaction is refused at startup and by `nox db`, with the step to take: start rc.13 or rc.14 once on it. Nodes on
+  rc.13 or rc.14 need no data step, in either direction.
+
 ### Changed
 
+- sled leaves the dependency graph, and with it RUSTSEC-2025-0057 (`fxhash`) and its exception.
+- libp2p 0.57.1 (libp2p-gossipsub 0.50.1, libp2p-noise 0.47 with snow 0.10.3 and curve25519-dalek 5.1.0, yamux
+  0.14.1) clears RUSTSEC-2026-0534 to 0537 and their exceptions.
+- reed-solomon-erasure builds with default features off. With sled gone and libp2p 0.57, `parking_lot` 0.11 and
+  `instant` leave the dependency graph, which clears RUSTSEC-2024-0384 and its exception.
 - The per-destination exit limit counts a request only after it passes the destination checks (the domain list
   and the address check after DNS), so a refused request spends no token.
+
+## [0.4.0-rc.15] - 2026-12-08
+
+### Upgrade notes
+
+- Security release on top of rc.14: dependency updates only. Upgrade one node at a time; configuration files, the
+  Sphinx wire, fragment, FEC and SURB formats and the stored record encodings stay as in rc.14, and rc.14 nodes,
+  nox-kps relays and published clients interoperate.
 
 ### Security
 
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), snow 0.9.7 (RUSTSEC-2026-0626) and pin-project-lite 0.2.19 (yanked 0.2.16).
 - curve25519-dalek RUSTSEC-2026-0620 carries a dated exception to 2027-03-31 ([SECURITY.md](SECURITY.md)).
+- The paste exception (RUSTSEC-2024-0436) runs to 2027-06-30 and the crypto-bigint exception (RUSTSEC-2026-0387) to 2027-03-31 ([SECURITY.md](SECURITY.md)).
 
 ## [0.4.0-rc.14] - 2026-11-22
 

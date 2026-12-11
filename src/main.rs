@@ -41,8 +41,8 @@ enum Command {
 
 #[derive(Subcommand, Debug)]
 enum DbCommand {
-    /// Return free pages of `nox.redb` to the filesystem. Imports a sled
-    /// database first if `db_path` still holds one.
+    /// Return free pages of `nox.redb` to the filesystem. Refuses a
+    /// `db_path` that still holds sled files (rc.12 and earlier).
     Compact,
     /// Print database size, page usage and record counts per kind.
     Stats,

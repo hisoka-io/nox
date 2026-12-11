@@ -15,6 +15,7 @@ use crate::network::connection_filter::ConnectionFilter;
 use crate::services::network_manager::TopologyManager;
 use crate::telemetry::metrics::MetricsService;
 use dashmap::DashMap;
+use libp2p::core::transport::PortUse;
 use libp2p::core::Endpoint;
 use libp2p::swarm::{
     dummy, ConnectionDenied, ConnectionId, FromSwarm, NetworkBehaviour, THandler, THandlerInEvent,
@@ -261,6 +262,7 @@ impl NetworkBehaviour for AdmissionGate {
         peer: PeerId,
         _addr: &Multiaddr,
         _role_override: Endpoint,
+        _port_use: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
         self.check_peer(peer)
     }
