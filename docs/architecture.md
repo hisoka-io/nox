@@ -160,7 +160,7 @@ Requests run in five lanes (paid, quote, proxy, control, tunnel), each with its 
 
 libp2p stack: TCP + Noise + Yamux + Ed25519 identity + CBOR serialization.
 
-Protocols: `/nox/packet/1` (Sphinx relay + handshake + topology), identify, ping, GossipSub (fee updates).
+Protocols: `/nox/packet/2` and `/nox/packet/1` (Sphinx relay + handshake + topology; version 2 sends a packet as a byte string, version 1 as an array of numbers at almost twice the size), identify, ping, GossipSub (fee updates).
 
 DoS protection: token-bucket rate limiting (3 tiers: Unknown/Trusted/Penalized), max 1000 connections, /24 subnet filtering, graduated IP bans, session tickets for fast reconnection.
 

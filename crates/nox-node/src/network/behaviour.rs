@@ -1,10 +1,10 @@
 use libp2p::connection_limits::{self, ConnectionLimits};
 use libp2p::request_response::ProtocolSupport;
-use libp2p::StreamProtocol;
 use libp2p::{gossipsub, identify, ping, request_response, swarm::NetworkBehaviour};
 use serde::{Deserialize, Serialize};
 
 use super::admission::AdmissionGate;
+use super::packet_codec::{PacketCodec, PACKET_PROTOCOL_V1, PACKET_PROTOCOL_V2};
 use nox_core::models::handshake::Handshake;
 use nox_core::models::topology::TopologySnapshot;
 
@@ -56,7 +56,7 @@ pub struct NoxBehaviour {
     pub ping: ping::Behaviour,
     pub identify: identify::Behaviour,
     pub gossipsub: gossipsub::Behaviour,
-    pub direct_message: request_response::cbor::Behaviour<SystemMessage, SystemMessage>,
+    pub direct_message: request_response::Behaviour<PacketCodec>,
 }
 
 impl NoxBehaviour {
@@ -79,8 +79,9 @@ impl NoxBehaviour {
 
         let rr_config = request_response::Config::default()
             .with_max_concurrent_streams(config.max_concurrent_streams);
-        let direct_message = request_response::cbor::Behaviour::new(
-            [(StreamProtocol::new("/nox/packet/1"), ProtocolSupport::Full)],
+        let direct_message = request_response::Behaviour::new(
+            // In order of preference: nodes without version 2 get version 1.
+            [PACKET_PROTOCOL_V2, PACKET_PROTOCOL_V1].map(|p| (p, ProtocolSupport::Full)),
             rr_config,
         );
 

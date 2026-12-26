@@ -60,6 +60,53 @@ async fn assert_system_message(message: SystemMessage, expected_hex: &str) {
     );
 }
 
+/// Version 2 differs in packets only: the data is one byte string.
+#[tokio::test]
+async fn packet_protocol_v2_bytes() {
+    let protocol = StreamProtocol::new("/nox/packet/2");
+    let mut codec = wire_codec(|behaviour| &behaviour.direct_message);
+    for (message, expected_hex) in [
+        (
+            SystemMessage::Packet(SphinxPacket {
+                id: "ab".into(),
+                data: vec![1, 2, 255],
+            }),
+            "a1665061636b6574a26269646261626464617461430102ff".to_string(),
+        ),
+        (SystemMessage::Ack, "a1654f746865726341636b".into()),
+    ] {
+        let mut request = Vec::new();
+        codec
+            .write_request(&protocol, &mut request, message.clone())
+            .await
+            .unwrap();
+        assert_eq!(hex::encode(&request), expected_hex, "{message:?}");
+        let mut response = Vec::new();
+        codec
+            .write_response(&protocol, &mut response, message.clone())
+            .await
+            .unwrap();
+        assert_eq!(response, request);
+        let read = codec.read_request(&protocol, &mut request.as_slice()).await;
+        assert_eq!(read.unwrap(), message);
+        let read = codec
+            .read_response(&protocol, &mut response.as_slice())
+            .await;
+        assert_eq!(read.unwrap(), message);
+    }
+
+    let packet = SystemMessage::Packet(SphinxPacket {
+        id: "00".repeat(16),
+        data: vec![0xff; 32_768],
+    });
+    let mut bytes = Vec::new();
+    codec
+        .write_request(&protocol, &mut bytes, packet)
+        .await
+        .unwrap();
+    assert!(bytes.len() < 32_768 + 64, "{} bytes", bytes.len());
+}
+
 fn handshake() -> Handshake {
     Handshake {
         version: 5,
