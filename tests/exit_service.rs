@@ -602,3 +602,113 @@ async fn test_exit_service_full_lane_drops_and_counts() {
     cancel.cancel();
     server.abort();
 }
+
+/// A response that waits for SURBs only ever uses SURBs sent for it. The exit numbers web
+/// requests at random, so SURBs filed under any other number stay unused.
+#[tokio::test]
+async fn surbs_filed_under_a_guessed_number_do_not_receive_the_response() {
+    let body = "x".repeat(400_000);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("address"));
+    let router = axum::Router::new().route("/", axum::routing::get(move || async move { body }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let bus = make_bus();
+    let publisher: Arc<dyn IEventPublisher> = bus.clone();
+    let metrics = MetricsService::new();
+    let packer = Arc::new(ResponsePacker::new());
+    let pending = ExitService::new_pending_map();
+    let accumulator = ExitService::new_surb_accumulator();
+    let http = nox_node::services::handlers::http::HttpHandler::new(
+        HttpConfig {
+            allow_private_ips: true,
+            ..HttpConfig::default()
+        },
+        packer.clone(),
+        publisher.clone(),
+        metrics.clone(),
+    )
+    .with_stash_remaining(ExitService::make_stash_closure(
+        pending.clone(),
+        accumulator.clone(),
+        packer.clone(),
+        publisher.clone(),
+    ));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let svc = ExitService::simulation(
+        bus.clone(),
+        Arc::new(TrafficHandler {
+            metrics: metrics.clone(),
+        }),
+        Arc::new(http),
+        Arc::new(EchoHandler::new(packer, publisher.clone())),
+        metrics,
+    )
+    .with_publisher(publisher)
+    .with_pending_replenishments(pending.clone())
+    .with_surb_accumulator(accumulator)
+    .with_cancel_token(cancel.clone());
+    let mut rx = bus.subscribe();
+    tokio::spawn(async move { svc.run().await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let deliver = |packet_id: &str, payload| {
+        bus.publish(NoxEvent::PayloadDecrypted {
+            packet_id: packet_id.to_string(),
+            payload,
+            reply_handle: None,
+            delivery: None,
+        })
+        .expect("publish");
+    };
+
+    let packet_id = "http-abc0000000000001";
+    let strangers = make_surbs(5);
+    let guess = u64::from_le_bytes(*b"http-abc");
+    deliver(
+        "http-def0000000000002",
+        anon_request(
+            &ServiceRequest::ReplenishSurbs {
+                request_id: guess,
+                surbs: strangers.clone(),
+            },
+            vec![],
+        ),
+    );
+    let own = make_surbs(3);
+    deliver(
+        packet_id,
+        anon_request(
+            &ServiceRequest::HttpRequest {
+                method: "GET".to_string(),
+                url,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            own.clone(),
+        ),
+    );
+
+    let mut used = Vec::new();
+    while let Ok(event) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+        if let Ok(NoxEvent::SendPacket {
+            reply_handle: Some(handle),
+            ..
+        }) = event
+        {
+            used.push(handle);
+        }
+    }
+    cancel.cancel();
+    server.abort();
+    assert!(own.iter().all(|surb| used.contains(&surb.id)));
+    let leaked = strangers.iter().filter(|surb| used.contains(&surb.id));
+    assert_eq!(leaked.count(), 0, "a stranger received the response");
+    assert_eq!(
+        pending.lock().len(),
+        1,
+        "the response waits for its own SURBs"
+    );
+}

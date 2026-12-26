@@ -13,6 +13,7 @@ use nox_core::models::wire_id::{reply_wire_id, PacketOrigin};
 use nox_core::traits::service::{ServiceError, ServiceHandler};
 use nox_core::traits::IEventPublisher;
 use nox_crypto::sphinx::surb::Surb;
+use rand::RngCore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
@@ -646,7 +647,7 @@ impl ServiceHandler for HttpHandler {
         "http"
     }
 
-    async fn handle(&self, packet_id: &str, payload: &RelayerPayload) -> Result<(), ServiceError> {
+    async fn handle(&self, _packet_id: &str, payload: &RelayerPayload) -> Result<(), ServiceError> {
         match payload {
             RelayerPayload::AnonymousRequest { inner, reply_surbs } => {
                 let request: ServiceRequest = nox_core::models::payloads::decode_payload_limited(
@@ -655,13 +656,9 @@ impl ServiceHandler for HttpHandler {
                 )
                 .map_err(ServiceError::ProcessingFailed)?;
 
-                let request_id = {
-                    let bytes = packet_id.as_bytes();
-                    let mut arr = [0u8; 8];
-                    let len = bytes.len().min(8);
-                    arr[..len].copy_from_slice(&bytes[..len]);
-                    u64::from_le_bytes(arr)
-                };
+                // Whoever knows this number can add SURBs to the response, so it must be
+                // unguessable.
+                let request_id = rand::rngs::OsRng.next_u64();
 
                 match &request {
                     ServiceRequest::HttpRequest { .. } => {
