@@ -405,7 +405,14 @@ async fn start_fixture_api(
             "/prices",
             get(
                 |axum::extract::State(state): axum::extract::State<FixtureState>| async move {
-                    Json(state.prices.read().await.clone())
+                    let mut prices = state.prices.read().await.clone();
+                    // An exit refuses a price seen long ago; these hold for as long as the mesh runs.
+                    if let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                        for entry in prices.values_mut() {
+                            entry.observed_at_unix = now.as_secs();
+                        }
+                    }
+                    Json(prices)
                 },
             ),
         )
