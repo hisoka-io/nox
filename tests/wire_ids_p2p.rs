@@ -85,10 +85,11 @@ async fn mesh(role_of_a: u8, c_mode: WireIdMode) -> (Node, Node, Node) {
     let b = start(WireIdMode::PerHop).await;
     let c = start(c_mode).await;
     let members = vec![member(0, &a, role_of_a), member(1, &b, 1), member(2, &c, 1)];
+    // Subscribe first: the nodes may link as soon as they know each other.
+    let mut b_events = b.bus.subscribe();
     for node in [&a, &b, &c] {
         node.topology.hydrate_from_snapshot(members.clone()).await;
     }
-    let mut b_events = b.bus.subscribe();
     for (from, to) in [(&a, &b), (&c, &b)] {
         from.bus
             .publish(NoxEvent::RelayerRegistered {
@@ -282,10 +283,11 @@ async fn passthrough_keeps_the_ingress_id_end_to_end() {
     let a = start(WireIdMode::Passthrough).await;
     let b = start(WireIdMode::Passthrough).await;
     let members = vec![member(0, &a, 1), member(1, &b, 1)];
+    // Subscribe first: the nodes may link as soon as they know each other.
+    let mut b_events = b.bus.subscribe();
     for node in [&a, &b] {
         node.topology.hydrate_from_snapshot(members.clone()).await;
     }
-    let mut b_events = b.bus.subscribe();
     a.bus
         .publish(NoxEvent::RelayerRegistered {
             address: "0xpeer".into(),
