@@ -125,11 +125,17 @@ const MAX_REPLENISHMENT_ROUNDS: u32 = 50;
 /// Stall timeout: if no new fragments arrive for this long, trigger replenishment.
 const STALL_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Most packets one replenishment sends.
-const MAX_REPLENISHMENT_PACKETS: usize = 10;
+/// Most replenishment packets on their way to one exit.
+const MAX_REPLENISHMENT_PACKETS: usize = 16;
+
+/// One spare packet for every this many, so a slow or lost one does not hold up the reply.
+const PACKETS_PER_SPARE: usize = 4;
 
 /// Replenishment packets sent without a pause.
 const REPLENISHMENT_BATCH: usize = 5;
+
+/// Pause between those batches, so the entry node is not overwhelmed.
+const REPLENISHMENT_PAUSE: Duration = Duration::from_millis(50);
 
 struct PendingRequest {
     response_tx: oneshot::Sender<Result<Vec<u8>, MixnetClientError>>,
@@ -139,6 +145,41 @@ struct PendingRequest {
     replenishment_rounds: u32,
     /// The exit's own number for this request, known once a fragment arrives.
     exit_request_id: Option<u64>,
+    /// Set while the exit is asking for more SURBs.
+    replenishment: Option<Replenishment>,
+}
+
+/// What an exit has been sent since it first ran out of SURBs.
+///
+/// It uses one SURB per fragment and one per request for more, and asks only when it has
+/// none left. The rest of what it was sent is still on its way.
+struct Replenishment {
+    first_remaining: usize,
+    /// Lowest number of missing fragments reported. Requests can arrive out of order.
+    remaining: usize,
+    repeat_requests: usize,
+    sent: usize,
+}
+
+impl Replenishment {
+    fn new(remaining: usize) -> Self {
+        Self {
+            first_remaining: remaining,
+            remaining,
+            repeat_requests: 0,
+            sent: 0,
+        }
+    }
+
+    fn asked_again(&mut self, remaining: usize) {
+        self.remaining = self.remaining.min(remaining);
+        self.repeat_requests += 1;
+    }
+
+    fn on_the_way(&self) -> usize {
+        let used = self.first_remaining - self.remaining + self.repeat_requests;
+        self.sent.saturating_sub(used)
+    }
 }
 
 type ResponseReceiver = Arc<RwLock<Option<mpsc::Receiver<(String, Vec<u8>)>>>>;
@@ -591,13 +632,14 @@ impl MixnetClient {
             {
                 req.replenishment_rounds += 1;
                 req.last_progress_at = Instant::now(); // reset to avoid rapid re-triggering
+                req.replenishment = None; // what was on its way is lost
                 stalled.push((*id, exit_request_id, req.replenishment_rounds));
             }
         }
 
         for (request_id, exit_request_id, round) in stalled {
             warn!(request_id, round, "Stall detected -- sending SURBs");
-            self.replenish(request_id, exit_request_id, DEFAULT_RPC_SURBS * 2);
+            self.replenish(request_id, exit_request_id, DEFAULT_RPC_SURBS * 2, 0);
         }
     }
 
@@ -612,28 +654,56 @@ impl MixnetClient {
             request_id,
             fragments_remaining, "Exit node ran out of SURBs -- sending replenishment batch"
         );
-        let total_surbs = (fragments_remaining as usize).max(DEFAULT_RPC_SURBS);
-        self.replenish(request_id, exit_request_id, total_surbs);
-    }
-
-    /// Sends `total_surbs` fresh SURBs for `request_id`, which the exit knows as
-    /// `exit_request_id`, in as few packets as they fit.
-    fn replenish(&self, request_id: u64, exit_request_id: u64, total_surbs: usize) {
-        let Some(path) = self.replenishment_paths.read().get(&request_id).cloned() else {
-            warn!(request_id, "No path stored for replenishment");
+        let mut pending = self.pending_requests.write();
+        let Some(request) = pending.get_mut(&request_id) else {
             return;
         };
-        let packets =
-            match self.replenishment_packets(&path, request_id, exit_request_id, total_surbs) {
-                Ok(packets) => packets,
-                Err(error) => {
-                    warn!(request_id, %error, "Replenishment failed");
-                    return;
-                }
-            };
+        let fragments = fragments_remaining as usize;
+        if let Some(replenishment) = &mut request.replenishment {
+            replenishment.asked_again(fragments);
+        }
+        let state = request
+            .replenishment
+            .get_or_insert_with(|| Replenishment::new(fragments));
+        if state.on_the_way() < state.remaining {
+            state.sent += self.replenish(
+                request_id,
+                exit_request_id,
+                state.remaining,
+                state.on_the_way(),
+            );
+        }
+    }
+
+    /// Sends fresh SURBs for `fragments` more fragments of `request_id`, which the exit knows
+    /// as `exit_request_id`, less the `on_the_way` ones. Returns how many it sent.
+    fn replenish(
+        &self,
+        request_id: u64,
+        exit_request_id: u64,
+        fragments: usize,
+        on_the_way: usize,
+    ) -> usize {
+        let Some(path) = self.replenishment_paths.read().get(&request_id).cloned() else {
+            warn!(request_id, "No path stored for replenishment");
+            return 0;
+        };
+        let (surbs, packets) = match self.replenishment_packets(
+            &path,
+            request_id,
+            exit_request_id,
+            fragments,
+            on_the_way,
+        ) {
+            Ok(built) => built,
+            Err(error) => {
+                warn!(request_id, %error, "Replenishment failed");
+                return 0;
+            }
+        };
         info!(
             request_id,
-            total_surbs,
+            surbs,
             packets = packets.len(),
             "Sending replenishment"
         );
@@ -646,9 +716,8 @@ impl MixnetClient {
             .fetch_add(packets.len() as u64, Ordering::Relaxed);
         tokio::spawn(async move {
             for (i, packet) in packets.into_iter().enumerate() {
-                // Pace: pause between batches to avoid overwhelming the entry node
                 if i > 0 && i % REPLENISHMENT_BATCH == 0 {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(REPLENISHMENT_PAUSE).await;
                 }
                 if let (Some(transport), Some(url)) = (&transport, &entry_url) {
                     let _ = transport.send_packet(url, &packet).await;
@@ -663,6 +732,7 @@ impl MixnetClient {
                 }
             }
         });
+        surbs
     }
 
     fn replenishment_packets(
@@ -670,8 +740,9 @@ impl MixnetClient {
         path: &[PathHop],
         request_id: u64,
         exit_request_id: u64,
-        total_surbs: usize,
-    ) -> Result<Vec<Vec<u8>>, MixnetClientError> {
+        fragments: usize,
+        on_the_way: usize,
+    ) -> Result<(usize, Vec<Vec<u8>>), MixnetClientError> {
         let payload = |surbs: Vec<Surb>| {
             let inner = encode_payload(&ServiceRequest::ReplenishSurbs {
                 request_id: exit_request_id,
@@ -690,7 +761,16 @@ impl MixnetClient {
             .map_err(MixnetClientError::Serialization)?
             .len();
         let per_packet = ((MAX_PAYLOAD_SIZE - 2).saturating_sub(empty) / surb_size as usize).max(1);
-        let count = total_surbs.clamp(1, per_packet * MAX_REPLENISHMENT_PACKETS);
+        // Each packet that does not complete the reply costs one SURB to ask for more.
+        let needed_packets = fragments
+            .saturating_sub(1)
+            .div_ceil((per_packet - 1).max(1))
+            .max(1);
+        let spare_packets = needed_packets.div_ceil(PACKETS_PER_SPARE);
+        let count = (fragments + needed_packets - 1 + spare_packets * per_packet)
+            .min(per_packet * MAX_REPLENISHMENT_PACKETS)
+            .saturating_sub(on_the_way)
+            .max(1);
         surbs.extend(self.create_surbs(path, request_id, count - 1)?);
 
         let mut packets = Vec::new();
@@ -704,7 +784,7 @@ impl MixnetClient {
                 self.config.pow_difficulty,
             )?);
         }
-        Ok(packets)
+        Ok((count, packets))
     }
 
     fn cleanup_stale_requests(&self) {
@@ -806,6 +886,7 @@ impl MixnetClient {
                     last_progress_at: Instant::now(),
                     replenishment_rounds: 0,
                     exit_request_id: None,
+                    replenishment: None,
                 },
             );
         }
@@ -1588,6 +1669,19 @@ mod tests {
                 .replenishment_paths
                 .write()
                 .insert(REQUEST, path.clone());
+            let (response_tx, _response_rx) = oneshot::channel();
+            client.pending_requests.write().insert(
+                REQUEST,
+                PendingRequest {
+                    response_tx,
+                    reassembler: Reassembler::new(ReassemblerConfig::default()),
+                    created_at: Instant::now(),
+                    last_progress_at: Instant::now(),
+                    replenishment_rounds: 0,
+                    exit_request_id: None,
+                    replenishment: None,
+                },
+            );
             Self {
                 client,
                 keys,
@@ -1612,14 +1706,12 @@ mod tests {
             )
         }
 
-        /// Asserts that the exit receives `count` SURBs whose replies reach the request.
-        async fn expect_surbs(&mut self, count: usize) {
-            let mut received = 0;
-            while received < count {
-                let packet = tokio::time::timeout(Duration::from_secs(5), self.sent.recv())
-                    .await
-                    .expect("a replenishment packet")
-                    .expect("publisher open");
+        /// SURBs in each replenishment packet that reached the exit.
+        async fn replenishment(&mut self) -> Vec<usize> {
+            let mut batches = Vec::new();
+            while let Ok(Some(packet)) =
+                tokio::time::timeout(Duration::from_millis(400), self.sent.recv()).await
+            {
                 let payload = deliver(packet, &self.keys);
                 let Ok(RelayerPayload::AnonymousRequest { inner, .. }) =
                     decode_padded_relayer_payload_limited(&payload, 1 << 20)
@@ -1632,13 +1724,28 @@ mod tests {
                     panic!("expected SURBs");
                 };
                 assert_eq!(request_id, EXIT_REQUEST);
-                received += surbs.len();
+                batches.push(surbs.len());
             }
-            assert_eq!(received, count);
             let registry = self.client.surb_registry.read();
-            assert_eq!(registry.len(), count, "only the new SURBs are open");
             assert!(registry.values().all(|(request, _)| *request == REQUEST));
+            batches
         }
+
+        async fn ask(&self, fragments_remaining: usize) {
+            let (id, data) = self.reply(&need_more_surbs(fragments_remaining as u32));
+            self.client.handle_response(&id, &data).await;
+        }
+    }
+
+    /// Fragments an exit still has to send after using `batches`, asking after each.
+    fn send_with(mut fragments: usize, batches: &[usize]) -> usize {
+        for surbs in batches {
+            if *surbs >= fragments {
+                return 0;
+            }
+            fragments -= surbs - 1;
+        }
+        fragments
     }
 
     fn need_more_surbs(fragments_remaining: u32) -> RelayerPayload {
@@ -1649,11 +1756,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_exit_that_runs_out_of_surbs_gets_the_number_it_asked_for() {
+    async fn an_exit_that_runs_out_of_surbs_gets_enough_to_finish() {
         let mut path = ReplyPath::new();
-        let (id, data) = path.reply(&need_more_surbs(100));
-        path.client.handle_response(&id, &data).await;
-        path.expect_surbs(100).await;
+        path.ask(100).await;
+        let batches = path.replenishment().await;
+        assert_eq!(send_with(100, &batches), 0, "{batches:?}");
     }
 
     #[tokio::test]
@@ -1661,24 +1768,75 @@ mod tests {
         let mut path = ReplyPath::new();
         let reply = path.reply(&need_more_surbs(30));
         path.client.handle_responses_parallel(vec![reply]);
-        path.expect_surbs(30).await;
+        let batches = path.replenishment().await;
+        assert_eq!(send_with(30, &batches), 0, "{batches:?}");
+    }
+
+    #[tokio::test]
+    async fn losing_one_replenishment_packet_does_not_hold_up_the_reply() {
+        for fragments in [1, 30, 44, 100, 300] {
+            let mut path = ReplyPath::new();
+            path.ask(fragments).await;
+            let batches = path.replenishment().await;
+            for lost in 0..batches.len() {
+                let mut arrived = batches.clone();
+                arrived.remove(lost);
+                assert_eq!(
+                    send_with(fragments, &arrived),
+                    0,
+                    "{fragments}: {batches:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn surbs_on_their_way_are_not_sent_again() {
+        let mut path = ReplyPath::new();
+        path.ask(120).await;
+        let batches = path.replenishment().await;
+        assert!((3..10).contains(&batches.len()), "{batches:?}");
+        // The exit asks after every packet; the requests arrive out of order.
+        let mut left: Vec<_> = (1..batches.len())
+            .map(|used| send_with(120, &batches[..used]))
+            .filter(|fragments| *fragments > 0)
+            .collect();
+        left.swap(0, 1);
+        for fragments in left {
+            path.ask(fragments).await;
+        }
+        assert!(path.replenishment().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reply_beyond_one_replenishment_is_sent_the_rest() {
+        let mut path = ReplyPath::new();
+        let mut fragments = 1000;
+        path.ask(fragments).await;
+        let mut on_the_way = std::collections::VecDeque::from(path.replenishment().await);
+        assert_eq!(on_the_way.len(), MAX_REPLENISHMENT_PACKETS);
+        for _ in 0..3 {
+            let batch = on_the_way.pop_front().expect("SURBs on their way");
+            fragments = send_with(fragments, &[batch]);
+            path.ask(fragments).await;
+            assert_eq!(path.replenishment().await, [batch]);
+            on_the_way.push_back(batch);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finished_request_leaves_no_surbs_behind() {
+        let mut path = ReplyPath::new();
+        let (id, data) = path.reply(&need_more_surbs(30));
+        path.client.pending_requests.write().remove(&REQUEST);
+        path.client.handle_response(&id, &data).await;
+        assert!(path.replenishment().await.is_empty());
+        assert!(path.client.surb_registry.read().is_empty());
     }
 
     #[tokio::test]
     async fn a_stalled_reply_sends_surbs_the_exit_can_use() {
         let mut path = ReplyPath::new();
-        let (response_tx, _response_rx) = oneshot::channel();
-        path.client.pending_requests.write().insert(
-            REQUEST,
-            PendingRequest {
-                response_tx,
-                reassembler: Reassembler::new(ReassemblerConfig::default()),
-                created_at: Instant::now(),
-                last_progress_at: Instant::now(),
-                replenishment_rounds: 0,
-                exit_request_id: None,
-            },
-        );
         let (id, data) = path.reply(&RelayerPayload::ServiceResponse {
             request_id: EXIT_REQUEST,
             fragment: Fragment {
@@ -1697,7 +1855,8 @@ mod tests {
             request.last_progress_at -= STALL_TIMEOUT + Duration::from_secs(1);
         }
         path.client.check_stalled_requests();
-        path.expect_surbs(DEFAULT_RPC_SURBS * 2).await;
+        let batches = path.replenishment().await;
+        assert_eq!(send_with(DEFAULT_RPC_SURBS * 2, &batches), 0, "{batches:?}");
     }
 
     #[test]
