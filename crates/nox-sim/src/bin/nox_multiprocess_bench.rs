@@ -344,18 +344,29 @@ async fn run_throughput(
     for &target_pps in &targets {
         info!("Throughput step: {target_pps} pps for {duration_secs}s ({warmup_secs}s warmup)...");
         let interval = Duration::from_secs_f64(1.0 / target_pps as f64);
+        // `sleep(interval)` adds its own delay to every packet; the ticker holds the target rate.
+        let paced = std::env::var("NOX_BENCH_PACED").as_deref() == Ok("1");
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let step_duration = Duration::from_secs(duration_secs);
         let warmup_end = Duration::from_secs(warmup_secs);
         let step_start = Instant::now();
 
         let success = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fail = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let in_window = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let latencies: Arc<parking_lot::Mutex<Vec<u64>>> =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
         let mut pkt_idx = 0usize;
         let mut handles = Vec::new();
 
         while step_start.elapsed() < step_duration {
+            if paced {
+                ticker.tick().await;
+                if step_start.elapsed() >= step_duration {
+                    break;
+                }
+            }
             let is_warmup = step_start.elapsed() < warmup_end;
             let entry_idx = pkt_idx % n;
             let mid_idx = (pkt_idx + 1) % n;
@@ -382,6 +393,7 @@ async fn run_throughput(
 
             let succ = success.clone();
             let fl = fail.clone();
+            let window = in_window.clone();
             let lat = latencies.clone();
             let cl = client.clone();
 
@@ -420,6 +432,9 @@ async fn run_throughput(
 
                 match result {
                     Ok(elapsed) => {
+                        if (warmup_end..step_duration).contains(&step_start.elapsed()) {
+                            window.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if !is_warmup {
                             succ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             lat.lock().push(elapsed.as_micros() as u64);
@@ -434,7 +449,9 @@ async fn run_throughput(
             }));
 
             pkt_idx += 1;
-            tokio::time::sleep(interval).await;
+            if !paced {
+                tokio::time::sleep(interval).await;
+            }
         }
 
         // Drain handles
@@ -442,7 +459,9 @@ async fn run_throughput(
             let _ = h.await;
         }
 
-        let elapsed = step_start.elapsed().as_secs_f64();
+        // Deliveries per second of the measurement window. Warmup and drain time are excluded.
+        let achieved_pps = in_window.load(std::sync::atomic::Ordering::Relaxed) as f64
+            / step_duration.saturating_sub(warmup_end).as_secs_f64();
         let sc = success.load(std::sync::atomic::Ordering::Relaxed);
         let fc = fail.load(std::sync::atomic::Ordering::Relaxed);
         let total = sc + fc;
@@ -451,7 +470,7 @@ async fn run_throughput(
 
         points.push(ThroughputPoint {
             target_pps,
-            achieved_pps: sc as f64 / elapsed,
+            achieved_pps,
             success_count: sc,
             fail_count: fc,
             loss_rate: if total > 0 {
@@ -463,8 +482,7 @@ async fn run_throughput(
         });
 
         info!(
-            "  -> achieved {:.1} pps, {sc} ok, {fc} fail, loss={:.2}%",
-            sc as f64 / elapsed,
+            "  -> achieved {achieved_pps:.1} pps, {sc} ok, {fc} fail, loss={:.2}%",
             if total > 0 {
                 fc as f64 / total as f64 * 100.0
             } else {

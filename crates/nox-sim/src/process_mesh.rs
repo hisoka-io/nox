@@ -60,11 +60,15 @@ pub fn generate_node_config(
     config.routing_private_key = routing_private_key.into();
     config.eth_wallet_private_key = hex::encode(rand::random::<[u8; 32]>());
     config.eth_rpc_url = eth_rpc_url.into();
-    config.min_pow_difficulty = 0;
+    if !production_like() {
+        config.min_pow_difficulty = 0;
+    }
     config.min_gas_balance = "0".into();
     config.relayer.mix_delay_ms = mix_delay_ms;
-    config.relayer.cover_traffic_rate = 0.0;
-    config.relayer.drop_traffic_rate = 0.0;
+    if !production_like() {
+        config.relayer.cover_traffic_rate = 0.0;
+        config.relayer.drop_traffic_rate = 0.0;
+    }
     config.relayer.wire_ids = wire_ids;
     // Generous limits for benchmark/stress-test workloads
     config.http.max_response_bytes = 128 * 1024 * 1024;
@@ -526,9 +530,21 @@ impl Drop for ProcessMesh {
     }
 }
 
+/// `NOX_BENCH_PROFILE=production-like` keeps the node defaults for `PoW` and cover traffic.
+/// The default benchmark profile turns both off to isolate packet processing.
+#[must_use]
+pub fn production_like() -> bool {
+    std::env::var("NOX_BENCH_PROFILE").as_deref() == Ok("production-like")
+}
+
 /// Build a Sphinx packet for HTTP injection (always exactly `PACKET_SIZE` bytes).
 pub fn build_padded_packet(path: &[PathHop], payload_bytes: &[u8]) -> Result<Vec<u8>> {
-    let packet = build_multi_hop_packet(path, payload_bytes, 0)?;
+    let difficulty = if production_like() {
+        nox_node::NoxConfig::default().min_pow_difficulty
+    } else {
+        0
+    };
+    let packet = build_multi_hop_packet(path, payload_bytes, difficulty)?;
     debug_assert_eq!(
         packet.len(),
         PACKET_SIZE,

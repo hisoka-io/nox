@@ -43,6 +43,10 @@ pub struct MixnetClientConfig {
     /// Accept a 2-hop `[entry, exit]` path when no mix with a distinct key is
     /// available. Off by default: route selection then returns `NoRoute`.
     pub allow_short_paths: bool,
+    /// Fewest SURBs to attach to a request, on top of what its budget asks for. 0 adds none.
+    pub min_surbs: usize,
+    /// Ask for format 2 replies, which carry no handle on the wire.
+    pub v2_replies: bool,
 }
 
 impl Default for MixnetClientConfig {
@@ -55,6 +59,8 @@ impl Default for MixnetClientConfig {
             default_fec_ratio: 0.3,
             http_poll_interval_ms: 25,
             allow_short_paths: false,
+            min_surbs: 0,
+            v2_replies: false,
         }
     }
 }
@@ -929,7 +935,7 @@ impl MixnetClient {
             _ => 0,
         };
         let fill_surbs = SurbBudget::fill_remaining_packet(inner_bytes);
-        let surb_count = budget_surbs.max(fill_surbs);
+        let surb_count = budget_surbs.max(fill_surbs).max(self.config.min_surbs);
 
         let path = self.select_route()?;
 
@@ -1099,15 +1105,21 @@ impl MixnetClient {
         };
 
         let pow = self.config.pow_difficulty;
+        let v2_replies = self.config.v2_replies;
         type SurbResult = Result<([u8; 16], Surb, SurbRecovery), SurbError>;
         let results: Vec<SurbResult> = {
             use rayon::prelude::*;
             (0..surb_count)
                 .into_par_iter()
                 .map(|_| {
-                    let surb_id: [u8; 16] = rand::random();
-                    let (surb, recovery) = Surb::new(&return_path, surb_id, pow)?;
-                    Ok((surb_id, surb, recovery))
+                    if v2_replies {
+                        let (surb, recovery) = Surb::new_v2(&return_path, pow)?;
+                        Ok((recovery.id, surb, recovery))
+                    } else {
+                        let surb_id: [u8; 16] = rand::random();
+                        let (surb, recovery) = Surb::new(&return_path, surb_id, pow)?;
+                        Ok((surb_id, surb, recovery))
+                    }
                 })
                 .collect()
         };
@@ -1734,7 +1746,7 @@ mod tests {
     }
 
     impl ReplyPath {
-        fn new() -> Self {
+        fn new(v2_replies: bool) -> Self {
             let keys: Vec<_> = (0..3)
                 .map(|_| StaticSecret::random_from_rng(rand::rngs::OsRng))
                 .collect();
@@ -1748,7 +1760,10 @@ mod tests {
                 .collect();
             let (sent_tx, sent) = mpsc::unbounded_channel();
             let (_tx, rx) = mpsc::channel(1);
-            let config = MixnetClientConfig::default();
+            let config = MixnetClientConfig {
+                v2_replies,
+                ..Default::default()
+            };
             let topology = Arc::new(RwLock::new(Vec::new()));
             let client = MixnetClient::new(topology, Arc::new(Capture(sent_tx)), rx, config);
             client
@@ -1784,7 +1799,11 @@ mod tests {
             let registry = self.client.surb_registry.read();
             let id = registry.keys().find(|id| !known.contains(*id));
             let payload = encode_payload(payload).expect("encode");
-            let packet = surb.encapsulate(&payload);
+            let packet = if surb.is_v2() {
+                surb.encapsulate_v2(&payload)
+            } else {
+                surb.encapsulate(&payload)
+            };
             let return_keys = [self.keys[1].clone(), self.keys[0].clone()];
             (
                 format!("reply-0-{}", hex::encode(id.expect("new SURB"))),
@@ -1843,15 +1862,17 @@ mod tests {
 
     #[tokio::test]
     async fn an_exit_that_runs_out_of_surbs_gets_enough_to_finish() {
-        let mut path = ReplyPath::new();
-        path.ask(100).await;
-        let batches = path.replenishment().await;
-        assert_eq!(send_with(100, &batches), 0, "{batches:?}");
+        for v2_replies in [false, true] {
+            let mut path = ReplyPath::new(v2_replies);
+            path.ask(100).await;
+            let batches = path.replenishment().await;
+            assert_eq!(send_with(100, &batches), 0, "{batches:?}");
+        }
     }
 
     #[tokio::test]
     async fn a_batch_of_replies_can_ask_for_more_surbs() {
-        let mut path = ReplyPath::new();
+        let mut path = ReplyPath::new(true);
         let reply = path.reply(&need_more_surbs(30));
         path.client.handle_responses_parallel(vec![reply]);
         let batches = path.replenishment().await;
@@ -1861,7 +1882,7 @@ mod tests {
     #[tokio::test]
     async fn losing_one_replenishment_packet_does_not_hold_up_the_reply() {
         for fragments in [1, 30, 44, 100, 300] {
-            let mut path = ReplyPath::new();
+            let mut path = ReplyPath::new(true);
             path.ask(fragments).await;
             let batches = path.replenishment().await;
             for lost in 0..batches.len() {
@@ -1878,7 +1899,7 @@ mod tests {
 
     #[tokio::test]
     async fn surbs_on_their_way_are_not_sent_again() {
-        let mut path = ReplyPath::new();
+        let mut path = ReplyPath::new(true);
         path.ask(120).await;
         let batches = path.replenishment().await;
         assert!((3..10).contains(&batches.len()), "{batches:?}");
@@ -1896,7 +1917,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_beyond_one_replenishment_is_sent_the_rest() {
-        let mut path = ReplyPath::new();
+        let mut path = ReplyPath::new(true);
         let mut fragments = 1000;
         path.ask(fragments).await;
         let mut on_the_way = std::collections::VecDeque::from(path.replenishment().await);
@@ -1912,7 +1933,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_finished_request_leaves_no_surbs_behind() {
-        let mut path = ReplyPath::new();
+        let mut path = ReplyPath::new(true);
         let (id, data) = path.reply(&need_more_surbs(30));
         path.client.pending_requests.write().remove(&REQUEST);
         path.client.handle_response(&id, &data).await;
@@ -1923,7 +1944,7 @@ mod tests {
     #[tokio::test]
     async fn replies_still_arrive_after_the_entry_node_closes_the_websocket() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut path = ReplyPath::new();
+        let mut path = ReplyPath::new(true);
         let (_tx, rx) = mpsc::channel(1);
         *path.client.response_rx.write() = Some(rx);
         path.client.entry_url = Some(format!("http://{}", listener.local_addr().unwrap()));
@@ -1978,7 +1999,7 @@ mod tests {
             FirstTry::GoesSilent,
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut path = ReplyPath::new();
+            let mut path = ReplyPath::new(true);
             let (_tx, rx) = mpsc::channel(1);
             *path.client.response_rx.write() = Some(rx);
             path.client.entry_url = Some(format!("http://{}", listener.local_addr().unwrap()));
@@ -2026,7 +2047,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stalled_reply_sends_surbs_the_exit_can_use() {
-        let mut path = ReplyPath::new();
+        let mut path = ReplyPath::new(true);
         let (id, data) = path.reply(&RelayerPayload::ServiceResponse {
             request_id: EXIT_REQUEST,
             fragment: Fragment {

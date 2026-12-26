@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use nox_client::{HttpPacketTransport, MixnetClient, MixnetClientConfig, TopologyNode};
 use nox_node::services::handlers::http::SerializableHttpResponse;
 use nox_sim::bench_common::{self, BenchResult};
-use nox_sim::process_mesh::{find_nox_binary, ProcessMesh};
+use nox_sim::process_mesh::{find_nox_binary, production_like, ProcessMesh};
 use parking_lot::RwLock;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -402,13 +402,22 @@ fn create_mixnet_client(
 
     let config = MixnetClientConfig {
         timeout,
-        pow_difficulty: 0,
+        pow_difficulty: if production_like() {
+            nox_node::NoxConfig::default().min_pow_difficulty
+        } else {
+            0
+        },
         surbs_per_request: 10,
         entry_node_pubkey: Some(*mesh.nodes[0].sphinx_public_key.as_bytes()),
         default_fec_ratio: 0.3,
         // Fast polling for benchmarks -- 500ms default adds up to 250ms avg latency
         http_poll_interval_ms: 25,
         allow_short_paths: false,
+        min_surbs: std::env::var("NOX_BENCH_MIN_SURBS")
+            .ok()
+            .and_then(|count| count.parse().ok())
+            .unwrap_or(0),
+        v2_replies: std::env::var("NOX_BENCH_SURB_V2").as_deref() == Ok("1"),
     };
 
     let transport = Arc::new(HttpPacketTransport::with_client(
@@ -452,6 +461,15 @@ async fn fetch_via_mixnet(
     let http_resp: SerializableHttpResponse = bincode::deserialize(&response_bytes)
         .context("Failed to deserialize SerializableHttpResponse from mixnet")?;
 
+    if let Some(size) = target.url.strip_prefix("http://127.0.0.1:18080/bytes/") {
+        let expected: usize = size.parse().context("local response size")?;
+        if http_resp.status != 200
+            || http_resp.body.len() != expected
+            || !http_resp.body.iter().all(|byte| *byte == 0x5a)
+        {
+            bail!("local benchmark response failed status, length, or content validation");
+        }
+    }
     Ok(RunResult {
         latency_us: latency.as_micros() as u64,
         response_size: http_resp.body.len(),
