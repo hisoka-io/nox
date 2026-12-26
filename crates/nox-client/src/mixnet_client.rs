@@ -138,8 +138,33 @@ const REPLENISHMENT_BATCH: usize = 5;
 /// Pause between those batches, so the entry node is not overwhelmed.
 const REPLENISHMENT_PAUSE: Duration = Duration::from_millis(50);
 
-/// Shortest time between two WebSocket connections.
-const MIN_CONNECTION_TIME: Duration = Duration::from_secs(1);
+type EntrySocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Time limits of the WebSocket to the entry node.
+struct SocketTimes {
+    /// Longest wait for a connection to open.
+    connect: Duration,
+    /// Longest time without any frame. Entry nodes ping every 15 s.
+    silence: Duration,
+    /// How often requests and the socket are checked.
+    check: Duration,
+    /// Pause before the first try to connect again. It doubles with every failed try.
+    first_pause: Duration,
+    longest_pause: Duration,
+}
+
+impl Default for SocketTimes {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            silence: Duration::from_secs(45),
+            check: Duration::from_secs(5),
+            first_pause: Duration::from_secs(1),
+            longest_pause: Duration::from_mins(1),
+        }
+    }
+}
 
 /// Asks the entry node to push the replies to these SURBs, with their bytes as base64.
 fn subscribe_message(surb_ids: &[String]) -> serde_json::Value {
@@ -227,6 +252,7 @@ pub struct MixnetClient {
     pub adaptive_budget: AdaptiveSurbBudget,
     /// `request_id` -> path for `NeedMoreSurbs` replenishment.
     replenishment_paths: Arc<RwLock<HashMap<u64, Vec<PathHop>>>>,
+    socket_times: SocketTimes,
 }
 
 impl MixnetClient {
@@ -251,6 +277,7 @@ impl MixnetClient {
             responses_received: AtomicU64::new(0),
             adaptive_budget: AdaptiveSurbBudget::new(),
             replenishment_paths: Arc::new(RwLock::new(HashMap::new())),
+            socket_times: SocketTimes::default(),
         }
     }
 
@@ -274,46 +301,67 @@ impl MixnetClient {
 
         info!("MixnetClient response loop started");
 
-        let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
+        let times = &self.socket_times;
+        let mut cleanup_interval = tokio::time::interval(times.check);
 
-        // Try WebSocket for production mode, fall back to HTTP polling
-        let ws_url = self
+        let Some(url) = self
             .entry_url
             .as_ref()
-            .map(|u| u.replace("http://", "ws://").replace("https://", "wss://") + "/api/v1/ws");
+            .map(|u| u.replace("http://", "ws://").replace("https://", "wss://") + "/api/v1/ws")
+        else {
+            self.run_poll_response_loop(
+                &mut rx,
+                &mut cleanup_interval,
+                std::future::pending::<()>(),
+            )
+            .await;
+            return;
+        };
 
-        if let Some(url) = &ws_url {
-            loop {
-                let ws = match tokio_tungstenite::connect_async(url).await {
-                    Ok((ws, _)) => ws,
-                    Err(e) => {
-                        warn!("WebSocket connection failed ({e}), falling back to HTTP polling");
-                        break;
+        let mut pause = Duration::ZERO;
+        loop {
+            // The client polls over HTTP whenever it has no WebSocket.
+            let connect = async {
+                tokio::time::sleep(pause).await;
+                tokio::time::timeout(times.connect, tokio_tungstenite::connect_async(&url)).await
+            };
+            let Some(connected) = self
+                .run_poll_response_loop(&mut rx, &mut cleanup_interval, connect)
+                .await
+            else {
+                return;
+            };
+            let next_pause = match connected {
+                Ok(Ok((ws, _))) => {
+                    info!("WebSocket connected to {url}");
+                    match self
+                        .run_ws_response_loop(&mut rx, ws, &mut cleanup_interval)
+                        .await
+                    {
+                        ResponseLoopEnd::ChannelClosed => return,
+                        // Entry nodes close every WebSocket after a few minutes.
+                        ResponseLoopEnd::Disconnected => info!("WebSocket closed, reconnecting"),
                     }
-                };
-                info!("WebSocket connected to {url}");
-                let connected_at = Instant::now();
-                match self
-                    .run_ws_response_loop(&mut rx, ws, &mut cleanup_interval)
-                    .await
-                {
-                    ResponseLoopEnd::ChannelClosed => return,
-                    // Entry nodes close every WebSocket after a few minutes.
-                    ResponseLoopEnd::Disconnected => info!("WebSocket closed, reconnecting"),
+                    times.first_pause
                 }
-                tokio::time::sleep(MIN_CONNECTION_TIME.saturating_sub(connected_at.elapsed()))
-                    .await;
-            }
+                Ok(Err(error)) => {
+                    warn!("WebSocket connection failed ({error}), polling over HTTP");
+                    (pause * 2).clamp(times.first_pause, times.longest_pause)
+                }
+                Err(_) => {
+                    warn!("WebSocket connection timed out, polling over HTTP");
+                    (pause * 2).clamp(times.first_pause, times.longest_pause)
+                }
+            };
+            // Up to a quarter more, so the clients of a restarted node do not all return at once.
+            pause = next_pause.mul_f64(1.0 + rand::random::<f64>() / 4.0);
         }
-        self.run_poll_response_loop(rx, cleanup_interval).await;
     }
 
     async fn run_ws_response_loop(
         &self,
         rx: &mut mpsc::Receiver<(String, Vec<u8>)>,
-        ws: tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
+        ws: EntrySocket,
         cleanup_interval: &mut tokio::time::Interval,
     ) -> ResponseLoopEnd {
         let (mut ws_tx, mut ws_rx) = ws.split();
@@ -330,6 +378,7 @@ impl MixnetClient {
             let _ = ws_tx.send(WsMessage::Text(msg.to_string())).await;
         }
 
+        let mut last_frame_at = Instant::now();
         loop {
             tokio::select! {
                 msg = rx.recv() => {
@@ -340,6 +389,7 @@ impl MixnetClient {
                     }
                 }
                 ws_msg = ws_rx.next() => {
+                    last_frame_at = Instant::now();
                     match ws_msg {
                         Some(Ok(WsMessage::Text(text))) => {
                             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -368,27 +418,36 @@ impl MixnetClient {
                 _ = cleanup_interval.tick() => {
                     self.cleanup_stale_requests();
                     self.check_stalled_requests();
+                    if last_frame_at.elapsed() > self.socket_times.silence {
+                        warn!("No sign of the entry node, closing the WebSocket");
+                        return ResponseLoopEnd::Disconnected;
+                    }
                 }
             }
         }
     }
 
-    async fn run_poll_response_loop(
+    /// Polls for replies until `until` is done, and returns its output. `None` if the response
+    /// channel closed first.
+    async fn run_poll_response_loop<T>(
         &self,
-        mut rx: mpsc::Receiver<(String, Vec<u8>)>,
-        mut cleanup_interval: tokio::time::Interval,
-    ) {
+        rx: &mut mpsc::Receiver<(String, Vec<u8>)>,
+        cleanup_interval: &mut tokio::time::Interval,
+        until: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(until);
         let poll_ms = self.config.http_poll_interval_ms;
         let mut http_poll_interval = tokio::time::interval(Duration::from_millis(poll_ms));
 
         loop {
             tokio::select! {
+                done = &mut until => return Some(done),
                 msg = rx.recv() => {
                     if let Some((packet_id, data)) = msg {
                         self.handle_response(&packet_id, &data).await;
                     } else {
                         warn!("MixnetClient response channel closed");
-                        break;
+                        return None;
                     }
                 }
                 _ = http_poll_interval.tick(), if self.transport.is_some() => {
@@ -1899,6 +1958,55 @@ mod tests {
             () = path.client.run_response_loop() => panic!("the response loop stopped"),
             result = tokio::time::timeout(Duration::from_secs(10), entry_node) => {
                 result.expect("the reply after reconnecting");
+            }
+        }
+    }
+
+    /// What an entry node does with the first connection a client opens.
+    #[derive(Clone, Copy, Debug)]
+    enum FirstTry {
+        Refuses,
+        NeverAnswers,
+        GoesSilent,
+    }
+
+    #[tokio::test]
+    async fn a_client_finds_its_way_back_to_an_entry_node_that_failed() {
+        for first in [
+            FirstTry::Refuses,
+            FirstTry::NeverAnswers,
+            FirstTry::GoesSilent,
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut path = ReplyPath::new();
+            let (_tx, rx) = mpsc::channel(1);
+            *path.client.response_rx.write() = Some(rx);
+            path.client.entry_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+            path.client.socket_times = SocketTimes {
+                connect: Duration::from_millis(200),
+                silence: Duration::from_millis(200),
+                check: Duration::from_millis(50),
+                first_pause: Duration::from_millis(20),
+                longest_pause: Duration::from_millis(100),
+            };
+            let entry_node = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let kept = match first {
+                    FirstTry::Refuses => None,
+                    FirstTry::NeverAnswers => Some((Some(stream), None)),
+                    FirstTry::GoesSilent => {
+                        Some((None, Some(tokio_tungstenite::accept_async(stream).await)))
+                    }
+                };
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(stream).await.unwrap();
+                drop(kept);
+            };
+            tokio::select! {
+                () = path.client.run_response_loop() => panic!("the response loop stopped"),
+                result = tokio::time::timeout(Duration::from_secs(3), entry_node) => {
+                    assert!(result.is_ok(), "{first:?}: the client did not come back");
+                }
             }
         }
     }
