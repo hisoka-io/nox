@@ -1326,7 +1326,16 @@ impl NoxConfig {
             .add_source(File::from(Path::new(config_path)).required(false))
             .add_source(Environment::with_prefix("NOX").separator("__"));
 
-        builder.build()?.try_deserialize()
+        let config = builder.build().map_err(|error| match error {
+            // The cause quotes the damaged line, which may hold a private key.
+            ConfigError::FileParse { cause, .. } => {
+                let cause = cause.to_string();
+                let place = cause.lines().next().unwrap_or_default();
+                ConfigError::Message(format!("{config_path}: {place} (line not shown)"))
+            }
+            other => other,
+        })?;
+        config.try_deserialize()
     }
 
     pub fn validate(&self) -> Result<(), Vec<String>> {
@@ -1753,6 +1762,18 @@ mod tests {
             .iter()
             .any(|e| e.contains("\"https://demo.example/\"")));
         assert!(errors.iter().any(|e| e.contains("\"demo.example\"")));
+    }
+
+    #[test]
+    fn a_syntax_error_does_not_show_the_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nox.toml");
+        std::fs::write(&path, "p2p_port = 1\nrouting_private_key = \"5ec2e7\n").expect("write");
+        let error = NoxConfig::load(path.to_str().expect("utf-8 path"))
+            .expect_err("syntax error")
+            .to_string();
+        assert!(!error.contains("5ec2e7"), "{error}");
+        assert!(error.contains("line 2"), "{error}");
     }
 
     #[test]

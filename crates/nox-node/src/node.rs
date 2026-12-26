@@ -178,8 +178,12 @@ impl NoxNode {
             env!("CARGO_PKG_VERSION"),
             &format!("{:?}", config.node_role),
         );
+        let monitor_shutdown = shutdown_token.clone();
         join_set.spawn(async move {
-            process_monitor.run().await;
+            tokio::select! {
+                () = process_monitor.run() => {}
+                () = monitor_shutdown.cancelled() => {}
+            }
         });
 
         let response_buffer = Arc::new(

@@ -1230,6 +1230,15 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Creates a file that only this user can read.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    std::io::Write::write_all(&mut options.open(path)?, text.as_bytes())
+}
+
 /// Load or generate a P2P Ed25519 identity key (hex-encoded seed on disk).
 fn load_or_generate_p2p_key(identity_path: &str) -> Result<identity::Keypair, InfrastructureError> {
     let id_path = std::path::Path::new(identity_path);
@@ -1261,7 +1270,7 @@ fn load_or_generate_p2p_key(identity_path: &str) -> Result<identity::Keypair, In
         if let Ok(ed_kp) = keypair.clone().try_into_ed25519() {
             // ed25519_from_bytes() expects 32-byte seed, not full 64-byte keypair
             let hex_key = hex::encode(&ed_kp.to_bytes()[..32]);
-            if let Err(e) = std::fs::write(id_path, &hex_key) {
+            if let Err(e) = write_private(id_path, &hex_key) {
                 warn!(
                     path = %id_path.display(),
                     "Failed to save generated P2P identity: {e}. \
@@ -1282,6 +1291,19 @@ mod tests {
     use super::*;
     use nox_core::models::topology::RelayerNode;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_identity_file_is_private_and_loads_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("p2p_id.key");
+        let created = load_or_generate_p2p_key(path.to_str().unwrap()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let loaded = load_or_generate_p2p_key(path.to_str().unwrap()).unwrap();
+        assert_eq!(created.public(), loaded.public());
+    }
 
     #[tokio::test]
     async fn test_p2p_service_initialization() {
