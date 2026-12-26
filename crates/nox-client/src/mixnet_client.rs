@@ -6,6 +6,7 @@ use crate::surb_budget::{
 use crate::topology_node::TopologyNode;
 use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::rpc::types::{BlockNumberOrTag, Filter, FilterSet, Log};
+use base64::{prelude::BASE64_STANDARD, Engine};
 use nox_core::models::payloads::{decode_payload, encode_payload};
 
 use futures_util::{SinkExt, StreamExt};
@@ -139,6 +140,21 @@ const REPLENISHMENT_PAUSE: Duration = Duration::from_millis(50);
 
 /// Shortest time between two WebSocket connections.
 const MIN_CONNECTION_TIME: Duration = Duration::from_secs(1);
+
+/// Asks the entry node to push the replies to these SURBs, with their bytes as base64.
+fn subscribe_message(surb_ids: &[String]) -> serde_json::Value {
+    serde_json::json!({"type": "subscribe", "surb_ids": surb_ids, "encoding": "base64"})
+}
+
+/// The reply in a pushed message: base64, or an array of numbers from nodes without base64.
+fn reply_bytes(message: &serde_json::Value) -> Option<Vec<u8>> {
+    if let Some(text) = message.get("data_b64").and_then(|v| v.as_str()) {
+        return BASE64_STANDARD.decode(text).ok();
+    }
+    let numbers = message.get("data")?.as_array()?;
+    let byte = |v: &serde_json::Value| v.as_u64().and_then(|n| u8::try_from(n).ok());
+    numbers.iter().map(byte).collect()
+}
 
 enum ResponseLoopEnd {
     ChannelClosed,
@@ -310,7 +326,7 @@ impl MixnetClient {
         // Subscribe all active SURBs
         let ids: Vec<_> = self.surb_registry.read().keys().map(hex::encode).collect();
         if !ids.is_empty() {
-            let msg = serde_json::json!({"type": "subscribe", "surb_ids": ids});
+            let msg = subscribe_message(&ids);
             let _ = ws_tx.send(WsMessage::Text(msg.to_string())).await;
         }
 
@@ -328,11 +344,10 @@ impl MixnetClient {
                         Some(Ok(WsMessage::Text(text))) => {
                             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) {
                                 if msg.get("type").and_then(|v| v.as_str()) == Some("response") {
-                                    if let (Some(id), Some(data)) = (
+                                    if let (Some(id), Some(bytes)) = (
                                         msg.get("id").and_then(|v| v.as_str()),
-                                        msg.get("data").and_then(|v| v.as_array()),
+                                        reply_bytes(&msg),
                                     ) {
-                                        let bytes: Vec<_> = data.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect();
                                         self.handle_response(id, &bytes).await;
                                     }
                                 }
@@ -346,7 +361,7 @@ impl MixnetClient {
                 }
                 new_ids = sub_rx.recv() => {
                     if let Some(ids) = new_ids {
-                        let msg = serde_json::json!({"type": "subscribe", "surb_ids": ids});
+                        let msg = subscribe_message(&ids);
                         let _ = ws_tx.send(WsMessage::Text(msg.to_string())).await;
                     }
                 }
@@ -1873,6 +1888,7 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let subscribe = ws.next().await.unwrap().unwrap().into_text().unwrap();
             assert!(subscribe.contains(id.trim_start_matches("reply-0-")));
+            assert!(subscribe.contains(r#""encoding":"base64""#));
             let reply = serde_json::json!({"type": "response", "id": id, "data": data});
             ws.send(WsMessage::Text(reply.to_string())).await.unwrap();
             while path.client.pending_requests.read().contains_key(&REQUEST) {
@@ -1884,6 +1900,19 @@ mod tests {
             result = tokio::time::timeout(Duration::from_secs(10), entry_node) => {
                 result.expect("the reply after reconnecting");
             }
+        }
+    }
+
+    #[test]
+    fn pushed_replies_are_read_in_both_encodings() {
+        for (message, expected) in [
+            (serde_json::json!({"data_b64": "B/8="}), Some(vec![7, 255])),
+            (serde_json::json!({"data": [7, 255]}), Some(vec![7, 255])),
+            (serde_json::json!({"data_b64": "B/8"}), None),
+            (serde_json::json!({"data": [7, 256]}), None),
+            (serde_json::json!({}), None),
+        ] {
+            assert_eq!(reply_bytes(&message), expected, "{message}");
         }
     }
 
