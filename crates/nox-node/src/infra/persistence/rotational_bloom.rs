@@ -137,13 +137,16 @@ impl RotationalBloomFilter {
         self.state.read().await.current.fill_ratio()
     }
 
-    /// Recomputes the fill gauge now.
+    /// Recomputes the fill gauge now, and lets a full filter grow.
     pub async fn refresh_fill(&self) {
         let mut state = self.state.write().await;
-        self.publish_fill(&mut state);
+        self.look_at_fill(&mut state);
     }
 
-    fn publish_fill(&self, state: &mut BloomFilterState) {
+    /// Every look resets the insert counter, so every look must also check growth. Otherwise a
+    /// short persist interval would keep the counter low and the filter would never grow.
+    fn look_at_fill(&self, state: &mut BloomFilterState) {
+        state.current.grow_if_full();
         state.inserts_since_fill = 0;
         if let Some(metrics) = &self.metrics {
             metrics
@@ -234,7 +237,7 @@ impl RotationalBloomFilter {
         state.previous = previous;
         state.last_rotation = restored_last_rotation;
         state.last_rotation_unix = last_rotation_unix;
-        self.publish_fill(&mut state);
+        self.look_at_fill(&mut state);
         drop(state);
 
         info!(
@@ -343,7 +346,7 @@ impl RotationalBloomFilter {
         if let Some(metrics) = &self.metrics {
             metrics.replay_bloom_rotations_total.inc();
         }
-        self.publish_fill(state);
+        self.look_at_fill(state);
 
         if let Some(path) = self.persist_path.clone() {
             let file_bytes = Self::snapshot(state);
@@ -396,8 +399,7 @@ impl IReplayProtection for RotationalBloomFilter {
         self.persist.dirty.store(true, Ordering::Release);
         state.inserts_since_fill += 1;
         if state.inserts_since_fill >= self.refresh_inserts {
-            state.current.grow_if_full();
-            self.publish_fill(&mut state);
+            self.look_at_fill(&mut state);
         }
         Ok(false)
     }
@@ -856,6 +858,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_filter_that_is_looked_at_often_still_grows() {
+        let filter = make_filter(3600);
+        let mut rejected = 0;
+        for i in 0..20_000_u64 {
+            let seen = filter.check_and_tag(&i.to_le_bytes(), 0).await.unwrap();
+            rejected += u32::from(seen);
+            if i % (filter.refresh_inserts - 1) == 0 {
+                filter.refresh_fill().await;
+            }
+        }
+        assert!(rejected <= 60, "{rejected} of 20000 new tags rejected");
+    }
+
+    #[tokio::test]
     async fn grown_windows_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bloom.bin");
@@ -874,6 +890,18 @@ mod tests {
         for i in 0..8_000_u64 {
             assert!(restored.contains_for_test(&i.to_le_bytes()).await, "{i}");
         }
+
+        // The two windows come back in order: the next rotation forgets the older one.
+        restored.elapse_for_test(Duration::from_hours(1)).await;
+        restored.check_and_tag(b"after restart", 0).await.unwrap();
+        let (mut old, mut new) = (0, 0);
+        for i in 0..8_000_u64 {
+            let known = u32::from(restored.contains_for_test(&i.to_le_bytes()).await);
+            *(if i < 5_000 { &mut old } else { &mut new }) += known;
+        }
+        // Filters may be wrong about a few tags in a thousand.
+        assert!(old <= 50, "{old} of 5000 old tags still known");
+        assert!(new >= 2_950, "only {new} of 3000 newer tags known");
 
         // A damaged file is not read, and its counts do not reserve memory.
         let mut bytes = std::fs::read(&path).unwrap();
