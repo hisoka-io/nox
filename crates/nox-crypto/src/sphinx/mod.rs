@@ -19,6 +19,10 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519SecretKey};
 /// Constant-time ISO 7816-4 unpadding. Returns `None` if padding is invalid.
+///
+/// A single reverse pass finds the last `0x80` marker and checks that every
+/// byte after it is `0x00`. Every byte is visited exactly once whatever the
+/// payload length, so the scan does not leak the marker position.
 pub(crate) fn unpad_iso7816_inner(data: &[u8]) -> Option<Vec<u8>> {
     use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 
@@ -26,32 +30,28 @@ pub(crate) fn unpad_iso7816_inner(data: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    let mut marker_pos: i64 = -1;
+    let mut marker_pos: u64 = 0;
     let mut found_marker = Choice::from(0u8);
+    // Set if a byte other than 0x00 sits between the marker and the end.
+    let mut bad_padding = Choice::from(0u8);
 
     for i in (0..data.len()).rev() {
         let is_marker = data[i].ct_eq(&0x80);
-        let should_update = is_marker & !found_marker;
-        marker_pos = i64::conditional_select(&marker_pos, &(i as i64), should_update);
+        let is_zero = data[i].ct_eq(&0x00);
+        let in_padding = !found_marker;
+
+        bad_padding |= in_padding & !is_zero & !is_marker;
+
+        let should_update = is_marker & in_padding;
+        marker_pos = u64::conditional_select(&marker_pos, &(i as u64), should_update);
         found_marker |= is_marker;
     }
 
-    if marker_pos < 0 {
+    if !bool::from(found_marker & !bad_padding) {
         return None;
     }
 
-    let marker_idx = marker_pos as usize;
-
-    let mut all_zeros = Choice::from(1u8);
-    for &byte in &data[marker_idx + 1..] {
-        all_zeros &= byte.ct_eq(&0x00);
-    }
-
-    if !bool::from(all_zeros) {
-        return None;
-    }
-
-    Some(data[..marker_idx].to_vec())
+    Some(data[..marker_pos as usize].to_vec())
 }
 
 pub const ROUTING_INFO_SIZE: usize = 400;
@@ -1361,5 +1361,56 @@ mod tests {
         );
 
         assert_eq!(HEADER_SIZE, 32 + ROUTING_INFO_SIZE + MAC_SIZE + NONCE_SIZE);
+    }
+
+    /// Reference unpadding, written the obvious way (not constant-time).
+    fn unpad_reference(data: &[u8]) -> Option<Vec<u8>> {
+        let last_non_zero = data.iter().rposition(|&b| b != 0x00)?;
+        if data[last_non_zero] != 0x80 {
+            return None;
+        }
+        Some(data[..last_non_zero].to_vec())
+    }
+
+    #[test]
+    fn test_unpad_iso7816_edge_cases() {
+        assert_eq!(unpad_iso7816_inner(&[]), None);
+        assert_eq!(unpad_iso7816_inner(&[0x00, 0x00]), None);
+        assert_eq!(unpad_iso7816_inner(&[0x80]), Some(vec![]));
+        assert_eq!(unpad_iso7816_inner(&[0x80, 0x00, 0x00]), Some(vec![]));
+        // Earlier 0x80 bytes are payload, only the last one is the marker.
+        assert_eq!(
+            unpad_iso7816_inner(&[0x80, 0x01, 0x80, 0x00]),
+            Some(vec![0x80, 0x01])
+        );
+        // A non-zero byte after the marker is rejected wherever it sits.
+        assert_eq!(unpad_iso7816_inner(&[0x01, 0x80, 0x00, 0x01]), None);
+        assert_eq!(unpad_iso7816_inner(&[0x01, 0x80, 0x01, 0x00]), None);
+        assert_eq!(unpad_iso7816_inner(&[0x01, 0x02, 0x03]), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_unpad_iso7816_matches_reference(data in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::strategy::Just(0x00u8),
+                proptest::strategy::Just(0x80u8),
+                proptest::num::u8::ANY,
+            ],
+            0..64,
+        )) {
+            proptest::prop_assert_eq!(unpad_iso7816_inner(&data), unpad_reference(&data));
+        }
+
+        #[test]
+        fn prop_unpad_iso7816_roundtrip(
+            payload in proptest::collection::vec(proptest::num::u8::ANY, 0..64),
+            zeros in 0usize..32,
+        ) {
+            let mut padded = payload.clone();
+            padded.push(0x80);
+            padded.resize(padded.len() + zeros, 0x00);
+            proptest::prop_assert_eq!(unpad_iso7816_inner(&padded), Some(payload));
+        }
     }
 }

@@ -5,6 +5,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+### Security
+
+- SURB reply unpadding (`unpad_iso7816_inner`) checks the padding in one constant-time pass, so its timing no
+  longer depends on where the `0x80` marker sits (the reply payload length).
+
 ## [0.4.0-rc.16] - 2026-12-11
 
 ### Upgrade notes
