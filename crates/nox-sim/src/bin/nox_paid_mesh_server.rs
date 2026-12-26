@@ -80,6 +80,8 @@ struct Cli {
     native_price_e8: u128,
     #[arg(long)]
     fee_asset_price_e8: u128,
+    #[arg(long, default_value_t = 18)]
+    fee_asset_decimals: u8,
     #[arg(long, default_value_t = 16_100)]
     oracle_port: u16,
     #[arg(long, default_value = "NOX_PAID_MESH_EXIT_PRIVATE_KEY")]
@@ -506,7 +508,7 @@ async fn generate_and_spawn_node(
         config.tokens = vec![TokenConfig {
             address: cli.fee_asset_address.clone(),
             symbol: "MESH-FEE".to_string(),
-            decimals: 18,
+            decimals: cli.fee_asset_decimals,
             price_id: cli.fee_asset_price_id.clone(),
         }];
     }
