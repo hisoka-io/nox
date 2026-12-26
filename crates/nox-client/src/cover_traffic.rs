@@ -20,6 +20,7 @@ pub struct CoverTrafficController {
     publisher: Arc<dyn IEventPublisher>,
     transport: Option<Arc<dyn PacketTransport>>,
     entry_url: Option<String>,
+    entry_node_pubkey: Option<[u8; 32]>,
     pow_difficulty: u32,
     /// Average packets per second. 0 = disabled.
     lambda: f64,
@@ -39,6 +40,7 @@ impl CoverTrafficController {
             publisher,
             transport: None,
             entry_url: None,
+            entry_node_pubkey: None,
             pow_difficulty,
             lambda,
             running: Arc::new(AtomicBool::new(false)),
@@ -53,6 +55,14 @@ impl CoverTrafficController {
     ) -> Self {
         self.transport = Some(transport);
         self.entry_url = Some(entry_url);
+        self
+    }
+
+    /// Routes always start with this entry node. Needed with a transport unless the network has
+    /// only one entry node: the node behind the URL drops packets made for another one.
+    #[must_use]
+    pub fn with_entry_node(mut self, public_key: [u8; 32]) -> Self {
+        self.entry_node_pubkey = Some(public_key);
         self
     }
 
@@ -141,7 +151,7 @@ impl CoverTrafficController {
     fn select_route(&self) -> Result<Vec<PathHop>, String> {
         let topology = self.topology.read();
         let mut rng = rand::rngs::OsRng;
-        crate::route::select_path(&topology, None, false, &mut rng)
+        crate::route::select_path(&topology, self.entry_node_pubkey.as_ref(), false, &mut rng)
             .map_err(|e| format!("Insufficient topology for cover traffic: {e}"))
     }
 }
@@ -149,6 +159,7 @@ impl CoverTrafficController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::primitives::Address;
     use nox_core::traits::interfaces::EventBusError;
 
     struct NoopPublisher;
@@ -164,6 +175,27 @@ mod tests {
         let publisher = Arc::new(NoopPublisher);
         let controller = CoverTrafficController::new(topology, publisher, 0.0, 0);
         assert!(!controller.is_running());
+    }
+
+    #[test]
+    fn cover_packets_start_at_the_configured_entry_node() {
+        let node = |layer: u8, role| TopologyNode {
+            id: format!("node-{layer}"),
+            address: format!("http://node-{layer}"),
+            public_key: rand::random(),
+            layer,
+            eth_address: Address::ZERO,
+            role,
+        };
+        let nodes = vec![node(0, 1), node(0, 1), node(0, 1), node(1, 1), node(2, 2)];
+        let entry = nodes[1].public_key;
+        let topology = Arc::new(RwLock::new(nodes));
+        let controller = CoverTrafficController::new(topology, Arc::new(NoopPublisher), 1.0, 0)
+            .with_entry_node(entry);
+        for _ in 0..20 {
+            let path = controller.select_route().expect("route");
+            assert_eq!(path[0].public_key.to_bytes(), entry);
+        }
     }
 
     #[test]
