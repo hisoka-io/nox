@@ -11,13 +11,60 @@ use tracing::{debug, info, warn};
 
 use crate::telemetry::metrics::MetricsService;
 
-/// Inserts between two refreshes of the fill gauge. A refresh counts the set
-/// bits of the active filter, a few microseconds at the default capacity.
+/// Most inserts between two looks at how full the active filter is, fewer for
+/// small filters. A look counts the set bits of the filter, a few microseconds
+/// at the default capacity.
 const FILL_REFRESH_INSERTS: u64 = 1024;
 
+/// The tags of one window. When the newest filter is full, one of twice the size and half the
+/// false positive rate is added, so the rate of a window stays at about twice the configured
+/// one whatever the traffic.
+struct Window {
+    filters: Vec<BloomFilter>,
+    capacity: usize,
+    false_positive_rate: f64,
+}
+
+impl Window {
+    fn new(capacity: usize, false_positive_rate: f64) -> Self {
+        Self {
+            filters: vec![nth_bloom(capacity, false_positive_rate, 0)],
+            capacity,
+            false_positive_rate,
+        }
+    }
+
+    fn contains(&self, tag: &[u8]) -> bool {
+        self.filters.iter().any(|filter| filter.contains(tag))
+    }
+
+    fn insert(&mut self, tag: &[u8]) {
+        if let Some(newest) = self.filters.last_mut() {
+            newest.insert(tag);
+        }
+    }
+
+    /// Fill ratio of the filter that takes new tags.
+    fn fill_ratio(&self) -> f64 {
+        self.filters.last().map_or(0.0, fill_ratio)
+    }
+
+    fn grow_if_full(&mut self) {
+        let n = self.filters.len();
+        let allowed = self.false_positive_rate / (1_usize << (n - 1)) as f64;
+        let full = self.filters.last().is_some_and(|newest| {
+            fill_ratio(newest).powf(f64::from(newest.num_hashes())) >= allowed
+        });
+        if full {
+            let next = nth_bloom(self.capacity, self.false_positive_rate, n);
+            self.filters.push(next);
+        }
+    }
+}
+
 struct BloomFilterState {
-    current: BloomFilter,
-    previous: BloomFilter,
+    current: Window,
+    previous: Window,
     last_rotation: Instant,
     last_rotation_unix: u64,
     inserts_since_fill: u64,
@@ -43,6 +90,7 @@ pub struct RotationalBloomFilter {
     rotation_interval: Duration,
     capacity: usize,
     false_positive_rate: f64,
+    refresh_inserts: u64,
     persist_path: Option<PathBuf>,
     persist: Arc<PersistState>,
     metrics: Option<MetricsService>,
@@ -51,8 +99,8 @@ pub struct RotationalBloomFilter {
 impl RotationalBloomFilter {
     #[must_use]
     pub fn new(capacity: usize, false_positive_rate: f64, rotation_interval: Duration) -> Self {
-        let current = fresh_bloom(capacity, false_positive_rate);
-        let previous = fresh_bloom(capacity, false_positive_rate);
+        let current = Window::new(capacity, false_positive_rate);
+        let previous = Window::new(capacity, false_positive_rate);
         let now_unix = unix_now_secs();
 
         Self {
@@ -66,6 +114,7 @@ impl RotationalBloomFilter {
             rotation_interval,
             capacity,
             false_positive_rate,
+            refresh_inserts: FILL_REFRESH_INSERTS.min(capacity.div_ceil(64) as u64),
             persist_path: None,
             persist: Arc::new(PersistState {
                 next_seq: AtomicU64::new(0),
@@ -83,9 +132,9 @@ impl RotationalBloomFilter {
         self
     }
 
-    /// Share of set bits in the active (current) filter, 0.0 to 1.0.
+    /// Share of set bits in the filter that takes new tags, 0.0 to 1.0.
     pub async fn fill_ratio(&self) -> f64 {
-        fill_ratio(&self.state.read().await.current)
+        self.state.read().await.current.fill_ratio()
     }
 
     /// Recomputes the fill gauge now.
@@ -99,7 +148,7 @@ impl RotationalBloomFilter {
         if let Some(metrics) = &self.metrics {
             metrics
                 .replay_bloom_fill_ratio
-                .set(fill_ratio(&state.current));
+                .set(state.current.fill_ratio());
         }
     }
 
@@ -167,23 +216,13 @@ impl RotationalBloomFilter {
             return Ok(());
         }
 
-        let expected_bloom_size = bloom_serialized_size(capacity, fpr);
-        let expected_file_size = 8 + expected_bloom_size * 2;
-
-        if bytes.len() != expected_file_size {
+        let Some((current, previous)) = deserialize_windows(&bytes[8..], capacity, fpr)? else {
             warn!(
                 file_size = bytes.len(),
-                expected_file_size,
                 "Bloom persist file size mismatch (capacity changed?) -- starting fresh."
             );
             return Ok(());
-        }
-
-        let current_bytes = &bytes[8..8 + expected_bloom_size];
-        let previous_bytes = &bytes[8 + expected_bloom_size..];
-
-        let current = deserialize_bloom(current_bytes, capacity, fpr)?;
-        let previous = deserialize_bloom(previous_bytes, capacity, fpr)?;
+        };
 
         let elapsed_since_rotation = Duration::from_secs(elapsed_secs);
         let restored_last_rotation = Instant::now()
@@ -296,7 +335,7 @@ impl RotationalBloomFilter {
 
         let old_current = std::mem::replace(
             &mut state.current,
-            fresh_bloom(self.capacity, self.false_positive_rate),
+            Window::new(self.capacity, self.false_positive_rate),
         );
         state.previous = old_current;
         state.last_rotation = Instant::now();
@@ -356,7 +395,8 @@ impl IReplayProtection for RotationalBloomFilter {
         state.current.insert(tag);
         self.persist.dirty.store(true, Ordering::Release);
         state.inserts_since_fill += 1;
-        if state.inserts_since_fill >= FILL_REFRESH_INSERTS {
+        if state.inserts_since_fill >= self.refresh_inserts {
+            state.current.grow_if_full();
             self.publish_fill(&mut state);
         }
         Ok(false)
@@ -399,7 +439,8 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), InfrastructureError
 const BLOOM_SEED: u128 = 0;
 
 // Wire format per filter: [4B num_hashes LE] [N×8B bitvector LE]
-// File format: [8B timestamp LE] [current_filter] [previous_filter]
+// File format: [8B timestamp LE] [current_filter] [previous_filter], then, only if a window has
+// grown: [1B further current filters] [1B further previous filters] [these filters in order]
 
 fn fresh_bloom(capacity: usize, fpr: f64) -> BloomFilter {
     BloomFilter::with_false_pos(fpr)
@@ -407,23 +448,75 @@ fn fresh_bloom(capacity: usize, fpr: f64) -> BloomFilter {
         .expected_items(capacity)
 }
 
+/// The filter that is added to a window after `n` others.
+fn nth_bloom(capacity: usize, fpr: f64, n: usize) -> BloomFilter {
+    let factor = 1_usize << n;
+    fresh_bloom(capacity.saturating_mul(factor), fpr / factor as f64)
+}
+
 fn bloom_serialized_size(capacity: usize, fpr: f64) -> usize {
     let fresh = fresh_bloom(capacity, fpr);
     4 + fresh.as_slice().len() * 8
 }
 
-fn serialize_to_file_format(
-    timestamp: u64,
-    current: &BloomFilter,
-    previous: &BloomFilter,
-) -> Vec<u8> {
-    let cur_bytes = serialize_bloom(current);
-    let prev_bytes = serialize_bloom(previous);
-    let mut out = Vec::with_capacity(8 + cur_bytes.len() + prev_bytes.len());
-    out.extend_from_slice(&timestamp.to_le_bytes());
-    out.extend_from_slice(&cur_bytes);
-    out.extend_from_slice(&prev_bytes);
+fn serialize_to_file_format(timestamp: u64, current: &Window, previous: &Window) -> Vec<u8> {
+    let mut out = timestamp.to_le_bytes().to_vec();
+    for window in [current, previous] {
+        out.extend(window.filters.iter().take(1).flat_map(serialize_bloom));
+    }
+    let further = [current, previous].map(|window| &window.filters[1..]);
+    if further.iter().any(|filters| !filters.is_empty()) {
+        out.extend(further.map(|filters| filters.len() as u8));
+        out.extend(further.into_iter().flatten().flat_map(serialize_bloom));
+    }
     out
+}
+
+/// Reads what [`serialize_to_file_format`] wrote after the timestamp. `None` if the length does
+/// not fit the capacity.
+fn deserialize_windows(
+    bytes: &[u8],
+    capacity: usize,
+    fpr: f64,
+) -> Result<Option<(Window, Window)>, InfrastructureError> {
+    let size = bloom_serialized_size(capacity, fpr);
+    let mut windows = [Window::new(capacity, fpr), Window::new(capacity, fpr)];
+    let Some((first, further)) = bytes.split_at_checked(size * 2) else {
+        return Ok(None);
+    };
+    for (window, bytes) in windows.iter_mut().zip(first.chunks_exact(size)) {
+        window.filters = vec![deserialize_bloom(bytes, capacity, fpr)?];
+    }
+    if let [current, previous, rest @ ..] = further {
+        let mut rest = rest;
+        for (window, count) in windows.iter_mut().zip([*current, *previous]) {
+            for n in 1..=u32::from(count) {
+                let Some(factor) = 1_usize.checked_shl(n) else {
+                    return Ok(None);
+                };
+                let (capacity, fpr) = (capacity.saturating_mul(factor), fpr / factor as f64);
+                // A tag takes more than a byte, so a damaged count cannot ask for much memory.
+                if capacity > rest.len() {
+                    return Ok(None);
+                }
+                let size = bloom_serialized_size(capacity, fpr);
+                let Some((bytes, after)) = rest.split_at_checked(size) else {
+                    return Ok(None);
+                };
+                window
+                    .filters
+                    .push(deserialize_bloom(bytes, capacity, fpr)?);
+                rest = after;
+            }
+        }
+        if !rest.is_empty() {
+            return Ok(None);
+        }
+    } else if !further.is_empty() {
+        return Ok(None);
+    }
+    let [current, previous] = windows;
+    Ok(Some((current, previous)))
 }
 
 fn serialize_bloom(filter: &BloomFilter) -> Vec<u8> {
@@ -735,8 +828,8 @@ mod tests {
 
     #[test]
     fn test_file_format_roundtrip() {
-        let current = fresh_bloom(1_000, 0.001);
-        let previous = fresh_bloom(1_000, 0.001);
+        let current = Window::new(1_000, 0.001);
+        let previous = Window::new(1_000, 0.001);
         let ts = 1234567890u64;
 
         let file_bytes = serialize_to_file_format(ts, &current, &previous);
@@ -746,6 +839,53 @@ mod tests {
         // Verify timestamp
         let restored_ts = u64::from_le_bytes(file_bytes[..8].try_into().unwrap());
         assert_eq!(restored_ts, ts);
+    }
+
+    #[tokio::test]
+    async fn new_tags_pass_when_there_are_far_more_than_expected() {
+        let filter = make_filter(3600);
+        let mut rejected = 0;
+        for i in 0..100_000_u64 {
+            let seen = filter.check_and_tag(&i.to_le_bytes(), 0).await.unwrap();
+            rejected += u32::from(seen);
+        }
+        assert!(rejected <= 300, "{rejected} of 100000 new tags rejected");
+        for i in 0..100_000_u64 {
+            assert!(filter.check_and_tag(&i.to_le_bytes(), 0).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn grown_windows_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bloom.bin");
+        let filter = make_filter(3600).with_file_persistence(&path);
+        for i in 0..5_000_u64 {
+            filter.check_and_tag(&i.to_le_bytes(), 0).await.unwrap();
+        }
+        filter.elapse_for_test(Duration::from_hours(1)).await;
+        for i in 5_000..8_000_u64 {
+            filter.check_and_tag(&i.to_le_bytes(), 0).await.unwrap();
+        }
+        filter.persist_now().await.unwrap();
+
+        let restored = make_filter(3600).with_file_persistence(&path);
+        restored.restore_from_file().await.unwrap();
+        for i in 0..8_000_u64 {
+            assert!(restored.contains_for_test(&i.to_le_bytes()).await, "{i}");
+        }
+
+        // A damaged file is not read, and its counts do not reserve memory.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.truncate(bytes.len() - 1);
+        assert!(deserialize_windows(&bytes[8..], 1_000, 0.001)
+            .unwrap()
+            .is_none());
+        bytes.truncate(8 + bloom_serialized_size(1_000, 0.001) * 2);
+        bytes.extend([255, 255]);
+        assert!(deserialize_windows(&bytes[8..], 1_000, 0.001)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -768,7 +908,7 @@ mod tests {
             .with_metrics(metrics.clone());
         assert!(filter.fill_ratio().await.abs() < f64::EPSILON);
 
-        for i in 0..(FILL_REFRESH_INSERTS * 2) {
+        for i in 0..(filter.refresh_inserts * 8) {
             filter.check_and_tag(&i.to_le_bytes(), 0).await.unwrap();
         }
         let gauge = metrics.replay_bloom_fill_ratio.get();

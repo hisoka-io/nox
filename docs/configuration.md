@@ -116,7 +116,7 @@ Three reputation tiers: Unknown, Trusted, Penalized.
 | `queue_size` | `10000` | Pipeline channel capacity |
 | `worker_count` | `num_cpus` | Sphinx peeling workers |
 | `replay_window` | `3600` | Replay filter rotation window (seconds) |
-| `bloom_capacity` | `100000` | Replay filter capacity per window |
+| `bloom_capacity` | `100000` | Packets per window that the replay filter starts with. It grows by itself on a busier node, by about 4 to 10 bytes per packet |
 | `bloom_persist_interval_secs` | `60` | How often the replay filter is written to disk while it changes (also written on rotation and graceful shutdown; `0` = only those) |
 | `mix_delay_ms` | `500.0` | Average Poisson delay per hop (ms). The Hisoka testnet fleet runs `40.0`, the value in the run-nox templates; benchmarks and the paper also use evaluation settings such as 100 |
 | `cover_traffic_rate` | `0.05` | Loop cover packets/sec |

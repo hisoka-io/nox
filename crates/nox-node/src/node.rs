@@ -371,7 +371,7 @@ impl NoxNode {
             let bloom_path = std::path::Path::new(&config.db_path).join("bloom.bin");
             let filter = crate::infra::persistence::rotational_bloom::RotationalBloomFilter::new(
                 config.relayer.bloom_capacity,
-                0.001, // FP Rate
+                0.000_001, // each wrong hit drops a new packet, and a round trip passes many filters
                 std::time::Duration::from_secs(config.relayer.replay_window),
             )
             .with_file_persistence(&bloom_path)

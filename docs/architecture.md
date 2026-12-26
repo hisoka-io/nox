@@ -35,7 +35,7 @@ ECDH + key blinding account for ~95% of per-hop cost. Symmetric ops are negligib
 
 ### Replay protection
 
-Blake3 tag derived from the per-hop ECDH shared secret, checked after the header MAC verifies and before the body is decrypted. Checked against a rotational Bloom filter (`bloom_capacity`, 0.1% FP, `replay_window`). Tags are per-hop because key blinding changes the ephemeral key. The filter is written to `bloom.bin` on rotation, every `bloom_persist_interval_secs` while it changes, and on graceful shutdown.
+Blake3 tag derived from the per-hop ECDH shared secret, checked after the header MAC verifies and before the body is decrypted. Checked against a rotational Bloom filter (`bloom_capacity` to start with, `replay_window`) that grows with traffic, so its rate of false positives stays near one in a million on a busy node too. Tags are per-hop because key blinding changes the ephemeral key. The filter is written to `bloom.bin` on rotation, every `bloom_persist_interval_secs` while it changes, and on graceful shutdown.
 
 ### Padding
 
