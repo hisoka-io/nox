@@ -5,6 +5,33 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- Upgrade one node at a time; configuration files from rc.16 load as they are. The Sphinx wire, fragment, FEC and
+  SURB formats stay as in rc.16. A node with `/nox/packet/2` and one without link over `/nox/packet/1`.
+- The replay filter has a new size, so the first start logs a size mismatch for `bloom.bin` and begins a new one.
+- New P2P identity files get mode 0600. Run `chmod 600` once on the file of an existing node to match.
+
+### Added
+
+- nox-client: `MixnetClientConfig::v2_replies` and `min_surbs`, both off by default.
+- nox-client: `CoverTrafficController::with_entry_node` sets the entry node that every cover route starts with.
+
+### Changed
+
+- The replay filter grows with traffic. `bloom_capacity` is the size it starts with, and its rate of false positives
+  is about one in a million.
+- The exit adds parity to web replies that take several rounds of reply blocks. Spare blocks carry it, and the rest
+  waits for a client that asks again.
+- The exit numbers web requests with 64 random bits.
+- Nodes send packets to each other as a byte string (`/nox/packet/2`), about half the bytes of `/nox/packet/1`.
+- A node stops as soon as its services have ended.
+- A syntax error in the config file is reported with the file name and the place.
+- nox-client answers an exit that asks for more reply blocks, and counts those already on their way before it sends
+  more.
+- nox-client asks its entry node for base64 replies. It opens a new WebSocket when the old one closes or stays
+  silent, and polls over HTTP in between.
+
 ## [0.4.0-rc.16] - 2026-12-11
 
 ### Upgrade notes
