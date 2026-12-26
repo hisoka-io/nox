@@ -137,6 +137,14 @@ const REPLENISHMENT_BATCH: usize = 5;
 /// Pause between those batches, so the entry node is not overwhelmed.
 const REPLENISHMENT_PAUSE: Duration = Duration::from_millis(50);
 
+/// Shortest time between two WebSocket connections.
+const MIN_CONNECTION_TIME: Duration = Duration::from_secs(1);
+
+enum ResponseLoopEnd {
+    ChannelClosed,
+    Disconnected,
+}
+
 struct PendingRequest {
     response_tx: oneshot::Sender<Result<Vec<u8>, MixnetClientError>>,
     reassembler: Reassembler,
@@ -243,14 +251,14 @@ impl MixnetClient {
 
     /// Spawned as a background task to process incoming SURB responses.
     pub async fn run_response_loop(&self) {
-        let Some(rx) = self.response_rx.write().take() else {
+        let Some(mut rx) = self.response_rx.write().take() else {
             warn!("Response loop already running or receiver taken");
             return;
         };
 
         info!("MixnetClient response loop started");
 
-        let cleanup_interval = tokio::time::interval(Duration::from_secs(5));
+        let mut cleanup_interval = tokio::time::interval(Duration::from_secs(5));
 
         // Try WebSocket for production mode, fall back to HTTP polling
         let ws_url = self
@@ -258,37 +266,46 @@ impl MixnetClient {
             .as_ref()
             .map(|u| u.replace("http://", "ws://").replace("https://", "wss://") + "/api/v1/ws");
 
-        let ws_stream = if let Some(ref url) = ws_url {
-            match tokio_tungstenite::connect_async(url).await {
-                Ok((stream, _)) => {
-                    info!("WebSocket connected to {url}");
-                    Some(stream)
+        if let Some(url) = &ws_url {
+            loop {
+                let ws = match tokio_tungstenite::connect_async(url).await {
+                    Ok((ws, _)) => ws,
+                    Err(e) => {
+                        warn!("WebSocket connection failed ({e}), falling back to HTTP polling");
+                        break;
+                    }
+                };
+                info!("WebSocket connected to {url}");
+                let connected_at = Instant::now();
+                match self
+                    .run_ws_response_loop(&mut rx, ws, &mut cleanup_interval)
+                    .await
+                {
+                    ResponseLoopEnd::ChannelClosed => return,
+                    // Entry nodes close every WebSocket after a few minutes.
+                    ResponseLoopEnd::Disconnected => info!("WebSocket closed, reconnecting"),
                 }
-                Err(e) => {
-                    warn!("WebSocket connection failed ({e}), falling back to HTTP polling");
-                    None
-                }
+                tokio::time::sleep(MIN_CONNECTION_TIME.saturating_sub(connected_at.elapsed()))
+                    .await;
             }
-        } else {
-            None
-        };
-
-        if let Some(ws) = ws_stream {
-            self.run_ws_response_loop(rx, ws, cleanup_interval).await;
-        } else {
-            self.run_poll_response_loop(rx, cleanup_interval).await;
         }
+        self.run_poll_response_loop(rx, cleanup_interval).await;
     }
 
     async fn run_ws_response_loop(
         &self,
-        mut rx: mpsc::Receiver<(String, Vec<u8>)>,
+        rx: &mut mpsc::Receiver<(String, Vec<u8>)>,
         ws: tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
-        mut cleanup_interval: tokio::time::Interval,
-    ) {
+        cleanup_interval: &mut tokio::time::Interval,
+    ) -> ResponseLoopEnd {
         let (mut ws_tx, mut ws_rx) = ws.split();
+
+        // Channel for new SURB subscriptions from request creation. It is in place before the
+        // open SURBs are read, so a SURB made in between is subscribed too.
+        let (sub_tx, mut sub_rx) = mpsc::channel::<Vec<String>>(64);
+        *self.ws_subscribe_tx.write() = Some(sub_tx);
 
         // Subscribe all active SURBs
         let ids: Vec<_> = self.surb_registry.read().keys().map(hex::encode).collect();
@@ -297,17 +314,13 @@ impl MixnetClient {
             let _ = ws_tx.send(WsMessage::Text(msg.to_string())).await;
         }
 
-        // Channel for new SURB subscriptions from request creation
-        let (sub_tx, mut sub_rx) = mpsc::channel::<Vec<String>>(64);
-        *self.ws_subscribe_tx.write() = Some(sub_tx);
-
         loop {
             tokio::select! {
                 msg = rx.recv() => {
                     if let Some((packet_id, data)) = msg {
                         self.handle_response(&packet_id, &data).await;
                     } else {
-                        break;
+                        return ResponseLoopEnd::ChannelClosed;
                     }
                 }
                 ws_msg = ws_rx.next() => {
@@ -326,8 +339,7 @@ impl MixnetClient {
                             }
                         }
                         Some(Ok(WsMessage::Close(_))) | None => {
-                            warn!("WebSocket closed, stopping response loop");
-                            break;
+                            return ResponseLoopEnd::Disconnected;
                         }
                         _ => {}
                     }
@@ -1832,6 +1844,47 @@ mod tests {
         path.client.handle_response(&id, &data).await;
         assert!(path.replenishment().await.is_empty());
         assert!(path.client.surb_registry.read().is_empty());
+    }
+
+    #[tokio::test]
+    async fn replies_still_arrive_after_the_entry_node_closes_the_websocket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut path = ReplyPath::new();
+        let (_tx, rx) = mpsc::channel(1);
+        *path.client.response_rx.write() = Some(rx);
+        path.client.entry_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let (id, data) = path.reply(&RelayerPayload::ServiceResponse {
+            request_id: EXIT_REQUEST,
+            fragment: Fragment {
+                message_id: EXIT_REQUEST,
+                total_fragments: 1,
+                sequence: 0,
+                data: vec![1; 100],
+                fec: None,
+            },
+        });
+
+        let entry_node = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            ws.close(None).await.unwrap();
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let subscribe = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            assert!(subscribe.contains(id.trim_start_matches("reply-0-")));
+            let reply = serde_json::json!({"type": "response", "id": id, "data": data});
+            ws.send(WsMessage::Text(reply.to_string())).await.unwrap();
+            while path.client.pending_requests.read().contains_key(&REQUEST) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            () = path.client.run_response_loop() => panic!("the response loop stopped"),
+            result = tokio::time::timeout(Duration::from_secs(10), entry_node) => {
+                result.expect("the reply after reconnecting");
+            }
+        }
     }
 
     #[tokio::test]
