@@ -14,7 +14,7 @@ use nox_core::IEventPublisher;
 use nox_core::NoxEvent;
 use nox_core::{Fragment, Fragmenter, Reassembler, ReassemblerConfig};
 use nox_core::{RelayerPayload, RpcResponse, ServiceRequest};
-use nox_crypto::sphinx::packet::{MAX_PAYLOAD_SIZE, PACKET_SIZE};
+use nox_crypto::sphinx::packet::MAX_PAYLOAD_SIZE;
 use nox_crypto::sphinx::surb::{Surb, SurbError, SurbRecovery};
 use nox_crypto::sphinx::{build_multi_hop_packet, PathHop, SphinxError};
 use parking_lot::RwLock;
@@ -125,14 +125,20 @@ const MAX_REPLENISHMENT_ROUNDS: u32 = 50;
 /// Stall timeout: if no new fragments arrive for this long, trigger replenishment.
 const STALL_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Most packets one replenishment sends.
+const MAX_REPLENISHMENT_PACKETS: usize = 10;
+
+/// Replenishment packets sent without a pause.
+const REPLENISHMENT_BATCH: usize = 5;
+
 struct PendingRequest {
     response_tx: oneshot::Sender<Result<Vec<u8>, MixnetClientError>>,
     reassembler: Reassembler,
     created_at: Instant,
-    /// Track fragment count for stall detection.
-    last_fragment_count: u32,
     last_progress_at: Instant,
     replenishment_rounds: u32,
+    /// The exit's own number for this request, known once a fragment arrives.
+    exit_request_id: Option<u64>,
 }
 
 type ResponseReceiver = Arc<RwLock<Option<mpsc::Receiver<(String, Vec<u8>)>>>>;
@@ -293,6 +299,7 @@ impl MixnetClient {
                 }
                 _ = cleanup_interval.tick() => {
                     self.cleanup_stale_requests();
+                    self.check_stalled_requests();
                 }
             }
         }
@@ -325,7 +332,7 @@ impl MixnetClient {
                         }
                         match transport.recv_responses_batch(url, &surb_ids).await {
                             Ok(responses) if responses.len() > 10 => {
-                                self.handle_responses_parallel(responses).await;
+                                self.handle_responses_parallel(responses);
                             }
                             Ok(responses) => {
                                 for (id, data) in responses {
@@ -340,15 +347,15 @@ impl MixnetClient {
                 }
                 _ = cleanup_interval.tick() => {
                     self.cleanup_stale_requests();
-                    self.check_stalled_requests().await;
+                    self.check_stalled_requests();
                 }
             }
         }
     }
 
     /// Parallel batch: decrypt via rayon, then feed fragments into reassemblers.
-    async fn handle_responses_parallel(&self, responses: Vec<(String, Vec<u8>)>) {
-        type DecryptedItem = ([u8; 16], u64, Vec<u8>, String);
+    fn handle_responses_parallel(&self, responses: Vec<(String, Vec<u8>)>) {
+        type DecryptedItem = ([u8; 16], u64, Vec<u8>);
         let decrypted: Vec<Option<DecryptedItem>> = {
             let registry = self.surb_registry.read();
             use rayon::prelude::*;
@@ -358,22 +365,25 @@ impl MixnetClient {
                     let surb_id_hex = Self::extract_surb_id(packet_id)?;
                     let (request_id, recovery) = registry.get(&surb_id_hex)?;
                     let plain = recovery.decrypt(data).ok()?;
-                    Some((surb_id_hex, *request_id, plain, packet_id.clone()))
+                    Some((surb_id_hex, *request_id, plain))
                 })
                 .collect()
         };
 
-        for (surb_id, request_id, decrypted_data, packet_id) in decrypted.into_iter().flatten() {
+        for (surb_id, request_id, decrypted_data) in decrypted.into_iter().flatten() {
             match decode_payload::<RelayerPayload>(&decrypted_data) {
                 Ok(RelayerPayload::ServiceResponse { fragment, .. }) => {
                     self.surb_registry.write().remove(&surb_id);
                     self.responses_received.fetch_add(1, Ordering::Relaxed);
                     self.process_response_fragment(request_id, fragment);
                 }
-                Ok(RelayerPayload::NeedMoreSurbs { .. }) => {
+                Ok(RelayerPayload::NeedMoreSurbs {
+                    request_id: exit_request_id,
+                    fragments_remaining,
+                }) => {
                     self.surb_registry.write().remove(&surb_id);
                     self.responses_received.fetch_add(1, Ordering::Relaxed);
-                    self.handle_response(&packet_id, &decrypted_data).await;
+                    self.handle_need_more_surbs(request_id, exit_request_id, fragments_remaining);
                 }
                 _ => {
                     debug!("Parallel batch: unknown payload type, skipping");
@@ -436,142 +446,12 @@ impl MixnetClient {
                 self.process_response_fragment(request_id, fragment);
             }
             Ok(RelayerPayload::NeedMoreSurbs {
-                request_id: signal_request_id,
+                request_id: exit_request_id,
                 fragments_remaining,
             }) => {
                 self.surb_registry.write().remove(&surb_id);
                 self.responses_received.fetch_add(1, Ordering::Relaxed);
-                warn!(
-                    request_id = signal_request_id,
-                    fragments_remaining = fragments_remaining,
-                    "Exit node ran out of SURBs -- sending replenishment batch"
-                );
-                let replenish_request_id = signal_request_id;
-                let path_opt = self
-                    .replenishment_paths
-                    .read()
-                    .get(&replenish_request_id)
-                    .cloned();
-                if let Some(path) = path_opt {
-                    let total_surbs = (fragments_remaining as usize).max(DEFAULT_RPC_SURBS);
-                    let surbs_per_packet = 40usize; // ~700 B/SURB x 40 = 28 KB < 31 KB payload
-                    let max_packets_per_burst = 10usize; // matches SDK
-                    let packets_needed = total_surbs
-                        .div_ceil(surbs_per_packet)
-                        .min(max_packets_per_burst);
-
-                    info!(
-                        request_id = replenish_request_id,
-                        total_surbs,
-                        packets_needed,
-                        "Burst replenishment: sending {} packets with {} SURBs total",
-                        packets_needed,
-                        total_surbs,
-                    );
-
-                    let publisher = self.entry_publisher.clone();
-                    let transport = self.transport.clone();
-                    let entry_url = self.entry_url.clone();
-                    let pow = self.config.pow_difficulty;
-                    let counter_base = self
-                        .request_counter
-                        .fetch_add(packets_needed as u64, Ordering::Relaxed);
-
-                    let mut built_packets: Vec<Vec<u8>> = Vec::with_capacity(packets_needed);
-                    let mut surbs_allocated = 0;
-                    for pkt_idx in 0..packets_needed {
-                        let batch_size = surbs_per_packet.min(total_surbs - surbs_allocated);
-                        if batch_size == 0 {
-                            break;
-                        }
-                        match self.create_surbs(&path, replenish_request_id, batch_size) {
-                            Ok(fresh_surbs) => {
-                                surbs_allocated += batch_size;
-                                let inner = encode_payload(&ServiceRequest::ReplenishSurbs {
-                                    request_id: replenish_request_id,
-                                    surbs: fresh_surbs,
-                                })
-                                .unwrap_or_default();
-                                let replenish_payload = RelayerPayload::AnonymousRequest {
-                                    inner,
-                                    reply_surbs: vec![],
-                                };
-                                match encode_payload(&replenish_payload) {
-                                    Ok(bytes) if bytes.len() < MAX_PAYLOAD_SIZE - 1 => {
-                                        match build_multi_hop_packet(&path, &bytes, pow) {
-                                            Ok(mut pkt) => {
-                                                if pkt.len() < PACKET_SIZE {
-                                                    pkt.resize(PACKET_SIZE, 0);
-                                                }
-                                                built_packets.push(pkt);
-                                            }
-                                            Err(e) => {
-                                                warn!(
-                                                    pkt_idx,
-                                                    "Replenishment packet {} build failed: {e}",
-                                                    pkt_idx
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Ok(too_large) => {
-                                        warn!(
-                                            pkt_idx,
-                                            payload_len = too_large.len(),
-                                            "Replenishment packet {} payload too large ({} bytes), skipping",
-                                            pkt_idx, too_large.len()
-                                        );
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            pkt_idx,
-                                            "Replenishment packet {} encode failed: {e}", pkt_idx
-                                        );
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                warn!(
-                                    request_id = replenish_request_id,
-                                    pkt_idx,
-                                    "Failed to create replenishment SURBs for packet {pkt_idx}: {e}"
-                                );
-                            }
-                        }
-                    }
-
-                    if !built_packets.is_empty() {
-                        let path_clone = path.clone();
-                        tokio::spawn(async move {
-                            let _ = &path_clone;
-                            let batch_size = 5;
-                            let batch_delay = Duration::from_millis(200);
-                            for (i, pkt) in built_packets.into_iter().enumerate() {
-                                // Pace: pause between batches to avoid overwhelming entry node
-                                if i > 0 && i % batch_size == 0 {
-                                    tokio::time::sleep(batch_delay).await;
-                                }
-                                let pkt_id = format!("replenish-{}", counter_base + i as u64);
-                                if let (Some(ref tr), Some(ref url)) = (&transport, &entry_url) {
-                                    let _ = tr.send_packet(url, &pkt).await;
-                                } else {
-                                    let _ = publisher.publish(NoxEvent::PacketReceived {
-                                        packet_id: pkt_id,
-                                        data: pkt.clone(),
-                                        size_bytes: pkt.len(),
-                                        reply_handle: None,
-                                        prev_peer: None,
-                                    });
-                                }
-                            }
-                        });
-                    }
-                } else {
-                    warn!(
-                        request_id = replenish_request_id,
-                        "NeedMoreSurbs received but no path stashed for replenishment"
-                    );
-                }
+                self.handle_need_more_surbs(request_id, exit_request_id, fragments_remaining);
             }
             Ok(_) => {
                 self.surb_registry.write().remove(&surb_id);
@@ -634,8 +514,8 @@ impl MixnetClient {
             return;
         };
 
-        request.last_fragment_count += 1;
         request.last_progress_at = Instant::now();
+        request.exit_request_id = Some(fragment.message_id);
 
         match request.reassembler.add_fragment(fragment) {
             Ok(Some(assembled_data)) => {
@@ -700,102 +580,131 @@ impl MixnetClient {
     }
 
     /// Check for stalled requests and trigger replenishment if fragments stopped arriving.
-    async fn check_stalled_requests(&self) {
-        let stalled: Vec<(u64, u32)> = {
-            let mut pending = self.pending_requests.write();
-            let now = Instant::now();
-            let mut stalled = Vec::new();
-            for (id, req) in pending.iter_mut() {
-                if req.last_fragment_count > 0
-                    && now.duration_since(req.last_progress_at) > STALL_TIMEOUT
-                    && req.replenishment_rounds < MAX_REPLENISHMENT_ROUNDS
-                {
-                    req.replenishment_rounds += 1;
-                    req.last_progress_at = now; // reset to avoid rapid re-triggering
-                    stalled.push((*id, req.replenishment_rounds));
-                }
+    fn check_stalled_requests(&self) {
+        let mut stalled = Vec::new();
+        for (id, req) in self.pending_requests.write().iter_mut() {
+            let Some(exit_request_id) = req.exit_request_id else {
+                continue;
+            };
+            if req.last_progress_at.elapsed() > STALL_TIMEOUT
+                && req.replenishment_rounds < MAX_REPLENISHMENT_ROUNDS
+            {
+                req.replenishment_rounds += 1;
+                req.last_progress_at = Instant::now(); // reset to avoid rapid re-triggering
+                stalled.push((*id, exit_request_id, req.replenishment_rounds));
             }
-            stalled
+        }
+
+        for (request_id, exit_request_id, round) in stalled {
+            warn!(request_id, round, "Stall detected -- sending SURBs");
+            self.replenish(request_id, exit_request_id, DEFAULT_RPC_SURBS * 2);
+        }
+    }
+
+    /// Answers an exit that ran out of SURBs with `fragments_remaining` still to send.
+    fn handle_need_more_surbs(
+        &self,
+        request_id: u64,
+        exit_request_id: u64,
+        fragments_remaining: u32,
+    ) {
+        warn!(
+            request_id,
+            fragments_remaining, "Exit node ran out of SURBs -- sending replenishment batch"
+        );
+        let total_surbs = (fragments_remaining as usize).max(DEFAULT_RPC_SURBS);
+        self.replenish(request_id, exit_request_id, total_surbs);
+    }
+
+    /// Sends `total_surbs` fresh SURBs for `request_id`, which the exit knows as
+    /// `exit_request_id`, in as few packets as they fit.
+    fn replenish(&self, request_id: u64, exit_request_id: u64, total_surbs: usize) {
+        let Some(path) = self.replenishment_paths.read().get(&request_id).cloned() else {
+            warn!(request_id, "No path stored for replenishment");
+            return;
         };
-
-        for (request_id, round) in stalled {
-            let path_opt = self.replenishment_paths.read().get(&request_id).cloned();
-            if let Some(path) = path_opt {
-                let surbs_per_packet = 40usize;
-                let total_surbs = DEFAULT_RPC_SURBS * 2; // send a moderate burst
-                let packets_needed = total_surbs.div_ceil(surbs_per_packet);
-
-                warn!(
-                    request_id,
-                    round,
-                    packets = packets_needed,
-                    "Stall detected -- sending replenishment round {round}"
-                );
-
-                let publisher = self.entry_publisher.clone();
-                let transport = self.transport.clone();
-                let entry_url = self.entry_url.clone();
-                let pow = self.config.pow_difficulty;
-                let counter_base = self
-                    .request_counter
-                    .fetch_add(packets_needed as u64, Ordering::Relaxed);
-
-                let mut built_packets = Vec::new();
-                let mut surbs_allocated = 0;
-                for _ in 0..packets_needed {
-                    let batch_size = surbs_per_packet.min(total_surbs - surbs_allocated);
-                    if batch_size == 0 {
-                        break;
-                    }
-                    if let Ok(fresh_surbs) = self.create_surbs(&path, request_id, batch_size) {
-                        surbs_allocated += batch_size;
-                        let inner = encode_payload(&ServiceRequest::ReplenishSurbs {
-                            request_id,
-                            surbs: fresh_surbs,
-                        })
-                        .unwrap_or_default();
-                        let replenish_payload = RelayerPayload::AnonymousRequest {
-                            inner,
-                            reply_surbs: vec![],
-                        };
-                        if let Ok(bytes) = encode_payload(&replenish_payload) {
-                            if bytes.len() < MAX_PAYLOAD_SIZE - 1 {
-                                if let Ok(mut pkt) = build_multi_hop_packet(&path, &bytes, pow) {
-                                    if pkt.len() < PACKET_SIZE {
-                                        pkt.resize(PACKET_SIZE, 0);
-                                    }
-                                    built_packets.push(pkt);
-                                }
-                            }
-                        }
-                    }
+        let packets =
+            match self.replenishment_packets(&path, request_id, exit_request_id, total_surbs) {
+                Ok(packets) => packets,
+                Err(error) => {
+                    warn!(request_id, %error, "Replenishment failed");
+                    return;
                 }
+            };
+        info!(
+            request_id,
+            total_surbs,
+            packets = packets.len(),
+            "Sending replenishment"
+        );
 
-                if !built_packets.is_empty() {
-                    tokio::spawn(async move {
-                        let batch_size = 5;
-                        let batch_delay = Duration::from_millis(200);
-                        for (i, pkt) in built_packets.into_iter().enumerate() {
-                            if i > 0 && i % batch_size == 0 {
-                                tokio::time::sleep(batch_delay).await;
-                            }
-                            let pkt_id = format!("stall-replenish-{}", counter_base + i as u64);
-                            if let (Some(ref tr), Some(ref url)) = (&transport, &entry_url) {
-                                let _ = tr.send_packet(url, &pkt).await;
-                            } else {
-                                let _ = publisher.publish(NoxEvent::PacketReceived {
-                                    packet_id: pkt_id,
-                                    data: pkt.clone(),
-                                    size_bytes: pkt.len(),
-                                    reply_handle: None,
-                                    prev_peer: None,
-                                });
-                            }
-                        }
+        let publisher = self.entry_publisher.clone();
+        let transport = self.transport.clone();
+        let entry_url = self.entry_url.clone();
+        let counter_base = self
+            .request_counter
+            .fetch_add(packets.len() as u64, Ordering::Relaxed);
+        tokio::spawn(async move {
+            for (i, packet) in packets.into_iter().enumerate() {
+                // Pace: pause between batches to avoid overwhelming the entry node
+                if i > 0 && i % REPLENISHMENT_BATCH == 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if let (Some(transport), Some(url)) = (&transport, &entry_url) {
+                    let _ = transport.send_packet(url, &packet).await;
+                } else {
+                    let _ = publisher.publish(NoxEvent::PacketReceived {
+                        packet_id: format!("replenish-{}", counter_base + i as u64),
+                        size_bytes: packet.len(),
+                        data: packet,
+                        reply_handle: None,
+                        prev_peer: None,
                     });
                 }
             }
+        });
+    }
+
+    fn replenishment_packets(
+        &self,
+        path: &[PathHop],
+        request_id: u64,
+        exit_request_id: u64,
+        total_surbs: usize,
+    ) -> Result<Vec<Vec<u8>>, MixnetClientError> {
+        let payload = |surbs: Vec<Surb>| {
+            let inner = encode_payload(&ServiceRequest::ReplenishSurbs {
+                request_id: exit_request_id,
+                surbs,
+            })?;
+            encode_payload(&RelayerPayload::AnonymousRequest {
+                inner,
+                reply_surbs: vec![],
+            })
+        };
+        // SURBs of one path all have the same size, so the first shows how many fit.
+        let mut surbs = self.create_surbs(path, request_id, 1)?;
+        let surb_size = bincode::serialized_size(&surbs)
+            .map_err(|error| MixnetClientError::Serialization(error.to_string()))?;
+        let empty = payload(vec![])
+            .map_err(MixnetClientError::Serialization)?
+            .len();
+        let per_packet = ((MAX_PAYLOAD_SIZE - 2).saturating_sub(empty) / surb_size as usize).max(1);
+        let count = total_surbs.clamp(1, per_packet * MAX_REPLENISHMENT_PACKETS);
+        surbs.extend(self.create_surbs(path, request_id, count - 1)?);
+
+        let mut packets = Vec::new();
+        while !surbs.is_empty() {
+            let rest = surbs.split_off(per_packet.min(surbs.len()));
+            let bytes = payload(std::mem::replace(&mut surbs, rest))
+                .map_err(MixnetClientError::Serialization)?;
+            packets.push(build_multi_hop_packet(
+                path,
+                &bytes,
+                self.config.pow_difficulty,
+            )?);
         }
+        Ok(packets)
     }
 
     fn cleanup_stale_requests(&self) {
@@ -894,9 +803,9 @@ impl MixnetClient {
                     response_tx,
                     reassembler: Reassembler::new(reassembler_config),
                     created_at: Instant::now(),
-                    last_fragment_count: 0,
                     last_progress_at: Instant::now(),
                     replenishment_rounds: 0,
+                    exit_request_id: None,
                 },
             );
         }
@@ -1491,7 +1400,10 @@ impl MixnetClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nox_core::models::payloads::decode_padded_relayer_payload_limited;
     use nox_core::traits::interfaces::{EventBusError, InfrastructureError};
+    use nox_crypto::sphinx::{into_result, ProcessResult, SphinxHeader};
+    use x25519_dalek::{PublicKey, StaticSecret};
 
     struct NoopPublisher;
 
@@ -1614,6 +1526,178 @@ mod tests {
             eth_address: Address::ZERO,
             role,
         }
+    }
+
+    /// Carries `packet` through the hops that own `keys` and returns the delivered payload.
+    fn deliver(mut packet: Vec<u8>, keys: &[StaticSecret]) -> Vec<u8> {
+        for key in keys {
+            let (header, body) = SphinxHeader::from_bytes(&packet).expect("parse");
+            match into_result(header.process(key, body.to_vec()).expect("process")) {
+                ProcessResult::Forward {
+                    next_packet,
+                    processed_body,
+                    ..
+                } => packet = next_packet.to_bytes(&processed_body),
+                ProcessResult::Exit { payload } => return payload,
+            }
+        }
+        panic!("packet was not delivered");
+    }
+
+    struct Capture(mpsc::UnboundedSender<Vec<u8>>);
+
+    impl IEventPublisher for Capture {
+        fn publish(&self, event: NoxEvent) -> Result<usize, EventBusError> {
+            if let NoxEvent::PacketReceived { data, .. } = event {
+                let _ = self.0.send(data);
+            }
+            Ok(1)
+        }
+    }
+
+    const REQUEST: u64 = 7;
+    /// Exits number requests themselves.
+    const EXIT_REQUEST: u64 = 99;
+
+    struct ReplyPath {
+        client: MixnetClient,
+        keys: Vec<StaticSecret>,
+        path: Vec<PathHop>,
+        sent: mpsc::UnboundedReceiver<Vec<u8>>,
+    }
+
+    impl ReplyPath {
+        fn new() -> Self {
+            let keys: Vec<_> = (0..3)
+                .map(|_| StaticSecret::random_from_rng(rand::rngs::OsRng))
+                .collect();
+            let path: Vec<_> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| PathHop {
+                    public_key: PublicKey::from(key),
+                    address: format!("/dns4/node-{i}.example/tcp/9000"),
+                })
+                .collect();
+            let (sent_tx, sent) = mpsc::unbounded_channel();
+            let (_tx, rx) = mpsc::channel(1);
+            let config = MixnetClientConfig::default();
+            let topology = Arc::new(RwLock::new(Vec::new()));
+            let client = MixnetClient::new(topology, Arc::new(Capture(sent_tx)), rx, config);
+            client
+                .replenishment_paths
+                .write()
+                .insert(REQUEST, path.clone());
+            Self {
+                client,
+                keys,
+                path,
+                sent,
+            }
+        }
+
+        /// A reply from the exit as the client's entry node hands it over.
+        fn reply(&self, payload: &RelayerPayload) -> (String, Vec<u8>) {
+            let known: Vec<_> = self.client.surb_registry.read().keys().copied().collect();
+            let surbs = self.client.create_surbs(&self.path, REQUEST, 1);
+            let surb = surbs.expect("SURB").remove(0);
+            let registry = self.client.surb_registry.read();
+            let id = registry.keys().find(|id| !known.contains(*id));
+            let payload = encode_payload(payload).expect("encode");
+            let packet = surb.encapsulate(&payload);
+            let return_keys = [self.keys[1].clone(), self.keys[0].clone()];
+            (
+                format!("reply-0-{}", hex::encode(id.expect("new SURB"))),
+                deliver(packet.expect("reply").into_bytes(), &return_keys),
+            )
+        }
+
+        /// Asserts that the exit receives `count` SURBs whose replies reach the request.
+        async fn expect_surbs(&mut self, count: usize) {
+            let mut received = 0;
+            while received < count {
+                let packet = tokio::time::timeout(Duration::from_secs(5), self.sent.recv())
+                    .await
+                    .expect("a replenishment packet")
+                    .expect("publisher open");
+                let payload = deliver(packet, &self.keys);
+                let Ok(RelayerPayload::AnonymousRequest { inner, .. }) =
+                    decode_padded_relayer_payload_limited(&payload, 1 << 20)
+                else {
+                    panic!("expected an anonymous request");
+                };
+                let Ok(ServiceRequest::ReplenishSurbs { request_id, surbs }) =
+                    decode_payload(&inner)
+                else {
+                    panic!("expected SURBs");
+                };
+                assert_eq!(request_id, EXIT_REQUEST);
+                received += surbs.len();
+            }
+            assert_eq!(received, count);
+            let registry = self.client.surb_registry.read();
+            assert_eq!(registry.len(), count, "only the new SURBs are open");
+            assert!(registry.values().all(|(request, _)| *request == REQUEST));
+        }
+    }
+
+    fn need_more_surbs(fragments_remaining: u32) -> RelayerPayload {
+        RelayerPayload::NeedMoreSurbs {
+            request_id: EXIT_REQUEST,
+            fragments_remaining,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exit_that_runs_out_of_surbs_gets_the_number_it_asked_for() {
+        let mut path = ReplyPath::new();
+        let (id, data) = path.reply(&need_more_surbs(100));
+        path.client.handle_response(&id, &data).await;
+        path.expect_surbs(100).await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_replies_can_ask_for_more_surbs() {
+        let mut path = ReplyPath::new();
+        let reply = path.reply(&need_more_surbs(30));
+        path.client.handle_responses_parallel(vec![reply]);
+        path.expect_surbs(30).await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_reply_sends_surbs_the_exit_can_use() {
+        let mut path = ReplyPath::new();
+        let (response_tx, _response_rx) = oneshot::channel();
+        path.client.pending_requests.write().insert(
+            REQUEST,
+            PendingRequest {
+                response_tx,
+                reassembler: Reassembler::new(ReassemblerConfig::default()),
+                created_at: Instant::now(),
+                last_progress_at: Instant::now(),
+                replenishment_rounds: 0,
+                exit_request_id: None,
+            },
+        );
+        let (id, data) = path.reply(&RelayerPayload::ServiceResponse {
+            request_id: EXIT_REQUEST,
+            fragment: Fragment {
+                message_id: EXIT_REQUEST,
+                total_fragments: 2,
+                sequence: 0,
+                data: vec![1; 100],
+                fec: None,
+            },
+        });
+        path.client.handle_response(&id, &data).await;
+        path.client.check_stalled_requests();
+        assert!(path.sent.try_recv().is_err(), "not stalled yet");
+
+        if let Some(request) = path.client.pending_requests.write().get_mut(&REQUEST) {
+            request.last_progress_at -= STALL_TIMEOUT + Duration::from_secs(1);
+        }
+        path.client.check_stalled_requests();
+        path.expect_surbs(DEFAULT_RPC_SURBS * 2).await;
     }
 
     #[test]
