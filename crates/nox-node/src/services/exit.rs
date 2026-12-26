@@ -1587,6 +1587,7 @@ mod tests {
                 original_total_fragments: 2,
                 fragments_already_sent: 1,
                 original_data_len: 128,
+                fec: None,
             },
         }
     }

@@ -583,6 +583,7 @@ impl HttpHandler {
                                 original_total_fragments: total_fragments,
                                 fragments_already_sent: sequence,
                                 original_data_len: total_serialized_len,
+                                fec: None,
                             },
                         },
                     );

@@ -131,6 +131,8 @@ Reed-Solomon FEC on SURB responses handles packet loss without retransmission ro
 
 **Limits**: 255 shards per FEC group (GF(2^8)), 9,500 fragments per message. Forward messages are at most 6,553,600 bytes; larger responses arrive over several SURB rounds.
 
+**Several rounds**: a response that needs more SURBs than its request carried gets one parity shard per four data shards, plus eight, up to the 255 shard limit. Spare SURBs carry them. The rest waits at the exit for a client that asks again.
+
 ---
 
 ## Traffic shaping

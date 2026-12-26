@@ -68,7 +68,8 @@ impl PendingResponses {
         }
     }
 
-    /// Stashes `state`, evicting the oldest entries until the caps hold.
+    /// Stashes `state`, evicting the oldest entries until the caps hold. Entries with only
+    /// parity left go first and never displace a response that still has data to send.
     /// A state larger than the byte cap on its own is dropped. Returns how
     /// many entries were evicted or dropped.
     pub fn insert(&mut self, request_id: u64, state: PendingResponseState) -> usize {
@@ -84,11 +85,19 @@ impl PendingResponses {
             );
             return dropped + 1;
         }
+        let waiting = state.data_fragments_left() > 0;
         while self.entries.len() >= self.limits.max_pending_responses
             || self.bytes + size > self.limits.max_pending_bytes
         {
-            let Some(victim) = oldest(&self.entries) else {
-                break;
+            let only_parity = self
+                .entries
+                .iter()
+                .filter(|(_, (held, _))| held.data_fragments_left() == 0)
+                .min_by_key(|(_, (_, stored_at))| *stored_at)
+                .map(|(id, _)| *id);
+            let Some(victim) = only_parity.or_else(|| waiting.then(|| oldest(&self.entries))?)
+            else {
+                return dropped + 1;
             };
             self.remove(&victim);
             dropped += 1;
@@ -270,6 +279,7 @@ mod tests {
                 original_total_fragments: 2,
                 fragments_already_sent: 1,
                 original_data_len: bytes * 2,
+                fec: None,
             },
         }
     }
@@ -294,6 +304,24 @@ mod tests {
         assert_eq!(pending.len(), 3);
         assert!(!pending.contains_key(&0));
         assert!(pending.contains_key(&3));
+    }
+
+    #[test]
+    fn leftover_parity_never_displaces_waiting_responses() {
+        let only_parity = || {
+            let mut state = state(10);
+            state.continuation.fragments_already_sent = 2;
+            state
+        };
+        let mut pending = PendingResponses::new(limits());
+        pending.insert(0, state(10));
+        pending.insert(1, state(10));
+        pending.insert(2, only_parity());
+        assert_eq!(pending.insert(3, state(10)), 1);
+        assert!(!pending.contains_key(&2));
+        assert_eq!(pending.insert(4, only_parity()), 1);
+        assert!((0..4).filter(|id| pending.contains_key(id)).eq([0, 1, 3]));
+        assert!(!pending.contains_key(&4));
     }
 
     #[test]

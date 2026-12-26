@@ -59,20 +59,42 @@ pub struct ContinuationState {
     pub original_total_fragments: u32,
     pub fragments_already_sent: u32,
     pub original_data_len: usize,
+    /// Set when parity shards follow the data. They count in `original_total_fragments`.
+    pub fec: Option<FecInfo>,
 }
 
 #[derive(Debug, Clone)]
 pub struct PendingResponseState {
+    /// Unsent data, then the unsent parity shards.
     pub remaining_data: Vec<u8>,
     pub continuation: ContinuationState,
+}
+
+impl PendingResponseState {
+    /// Data fragments still to send. At 0 only parity is left, in case the client lost packets.
+    #[must_use]
+    pub fn data_fragments_left(&self) -> usize {
+        let state = &self.continuation;
+        let data = state
+            .fec
+            .as_ref()
+            .map_or(state.original_total_fragments, |fec| fec.data_shard_count);
+        data.saturating_sub(state.fragments_already_sent) as usize
+    }
 }
 
 #[derive(Debug)]
 pub struct PackResult {
     pub packets: Vec<PackedPacket>,
-    /// `None` when entire response was delivered; `Some` on partial (distress path).
+    /// What is left to send: data after a distress signal, or only parity. `None`: nothing.
     pub remaining: Option<PendingResponseState>,
 }
+
+/// Parity shards for a response that takes several rounds: one per this many data shards, which
+/// the client's spare SURBs carry,
+const DATA_PER_PARITY: usize = 4;
+/// and this many more for a client that asks again because fragments are missing.
+const RETRY_PARITY: usize = 8;
 
 pub struct ResponsePacker {
     metrics: Option<MetricsService>,
@@ -168,79 +190,18 @@ impl ResponsePacker {
 
         // Distress path: need at least 2 SURBs (1+ data, 1 distress signal).
         if d > surbs.len() {
-            if surbs.len() < 2 {
-                if let Some(ref m) = self.metrics {
-                    m.response_pack_total
-                        .get_or_create(&vec![(
-                            "result".to_string(),
-                            "error_insufficient_surbs".to_string(),
-                        )])
-                        .inc();
-                }
-                return Err(PackerError::InsufficientSurbs {
-                    needed: d,
-                    available: surbs.len(),
-                });
-            }
-            let data_surb_count = surbs.len() - 1;
-            let Some(distress_surb) = surbs.pop() else {
-                return Err(PackerError::InsufficientSurbs {
-                    needed: d,
-                    available: 0,
-                });
-            };
-            let fragments_remaining = (d - data_surb_count) as u32;
-
-            let mut fragments: Vec<Fragment> = data
-                .chunks(usable)
-                .take(data_surb_count)
-                .enumerate()
-                .map(|(i, chunk)| Fragment {
-                    message_id: request_id,
-                    total_fragments,
-                    sequence: i as u32,
-                    data: chunk.to_vec(),
-                    fec: None,
-                })
-                .collect();
-
-            let mut packets =
-                self.pack_fragments_with_surbs(request_id, &mut fragments, &mut surbs)?;
-
-            let distress_packet =
-                self.pack_distress_signal(request_id, fragments_remaining, distress_surb)?;
-            packets.push(distress_packet);
-
-            let bytes_sent = data_surb_count * usable;
-            let remaining_bytes = if bytes_sent < data.len() {
-                data[bytes_sent..].to_vec()
-            } else {
-                Vec::new()
-            };
-
+            let result = self.pack_continuation(request_id, &Self::split(data), surbs);
             if let Some(ref m) = self.metrics {
+                let result = match &result {
+                    Ok(_) => "partial_need_more_surbs",
+                    Err(PackerError::InsufficientSurbs { .. }) => "error_insufficient_surbs",
+                    Err(_) => "error_pack",
+                };
                 m.response_pack_total
-                    .get_or_create(&vec![(
-                        "result".to_string(),
-                        "partial_need_more_surbs".to_string(),
-                    )])
+                    .get_or_create(&vec![("result".to_string(), result.to_string())])
                     .inc();
             }
-            return Ok(PackResult {
-                packets,
-                remaining: if remaining_bytes.is_empty() {
-                    None
-                } else {
-                    Some(PendingResponseState {
-                        remaining_data: remaining_bytes,
-                        continuation: ContinuationState {
-                            original_total_fragments: total_fragments,
-                            fragments_already_sent: data_surb_count as u32,
-                            original_data_len: data.len(),
-                        },
-                    })
-                },
-            });
+            return result;
         }
 
         let mut fragments: Vec<Fragment> = data
@@ -387,87 +348,38 @@ impl ResponsePacker {
         }
 
         let cont = &state.continuation;
-        let original_total = cont.original_total_fragments;
-        let seq_offset = cont.fragments_already_sent;
-
-        let chunks: Vec<&[u8]> = data.chunks(usable).collect();
-        let remaining_d = chunks.len();
-
-        if remaining_d > surbs.len() {
+        let data_left = state.data_fragments_left();
+        let distress_surb = if data_left > surbs.len() {
             if surbs.len() < 2 {
                 return Err(PackerError::InsufficientSurbs {
-                    needed: remaining_d,
+                    needed: data_left,
                     available: surbs.len(),
                 });
             }
-            let data_surb_count = surbs.len() - 1;
-            let Some(distress_surb) = surbs.pop() else {
-                return Err(PackerError::InsufficientSurbs {
-                    needed: remaining_d,
-                    available: 0,
-                });
-            };
+            surbs.pop()
+        } else {
+            None
+        };
 
-            let mut fragments: Vec<Fragment> = chunks[..data_surb_count]
-                .iter()
-                .enumerate()
-                .map(|(i, chunk)| Fragment {
-                    message_id: request_id,
-                    total_fragments: original_total,
-                    sequence: seq_offset + i as u32,
-                    data: chunk.to_vec(),
-                    fec: None,
-                })
-                .collect();
-
-            let fragments_remaining = (remaining_d - data_surb_count) as u32;
-            let mut packets =
-                self.pack_fragments_with_surbs(request_id, &mut fragments, &mut surbs)?;
-
-            let distress_packet =
-                self.pack_distress_signal(request_id, fragments_remaining, distress_surb)?;
-            packets.push(distress_packet);
-
-            let bytes_sent_this_round = data_surb_count * usable;
-            let tail = if bytes_sent_this_round < data.len() {
-                data[bytes_sent_this_round..].to_vec()
-            } else {
-                Vec::new()
-            };
-
-            return Ok(PackResult {
-                packets,
-                remaining: if tail.is_empty() {
-                    None
-                } else {
-                    Some(PendingResponseState {
-                        remaining_data: tail,
-                        continuation: ContinuationState {
-                            original_total_fragments: original_total,
-                            fragments_already_sent: seq_offset + data_surb_count as u32,
-                            original_data_len: cont.original_data_len,
-                        },
-                    })
-                },
-            });
-        }
-
-        // FEC skipped on continuation rounds (would change total_fragments, breaking reassembly).
-        let mut fragments: Vec<Fragment> = chunks
-            .iter()
-            .enumerate()
-            .map(|(i, chunk)| Fragment {
+        // SURBs beyond the data carry parity.
+        let mut fragments: Vec<Fragment> = data
+            .chunks(usable)
+            .zip(cont.fragments_already_sent..)
+            .take(surbs.len())
+            .map(|(chunk, sequence)| Fragment {
                 message_id: request_id,
-                total_fragments: original_total,
-                sequence: seq_offset + i as u32,
+                total_fragments: cont.original_total_fragments,
+                sequence,
                 data: chunk.to_vec(),
-                fec: None,
+                fec: cont.fec.clone(),
             })
             .collect();
-
-        let packets = self.pack_fragments_with_surbs(request_id, &mut fragments, &mut surbs)?;
-
-        if let Some(ref m) = self.metrics {
+        let sent = fragments.len();
+        let mut packets = self.pack_fragments_with_surbs(request_id, &mut fragments, &mut surbs)?;
+        if let Some(surb) = distress_surb {
+            let fragments_remaining = (data_left - sent) as u32;
+            packets.push(self.pack_distress_signal(request_id, fragments_remaining, surb)?);
+        } else if let Some(ref m) = self.metrics {
             m.response_pack_total
                 .get_or_create(&vec![(
                     "result".to_string(),
@@ -476,10 +388,55 @@ impl ResponsePacker {
                 .inc();
         }
 
+        let unsent = data.get(sent * usable..).unwrap_or_default();
         Ok(PackResult {
             packets,
-            remaining: None,
+            remaining: (!unsent.is_empty()).then(|| PendingResponseState {
+                remaining_data: unsent.to_vec(),
+                continuation: ContinuationState {
+                    fragments_already_sent: cont.fragments_already_sent + sent as u32,
+                    ..cont.clone()
+                },
+            }),
         })
+    }
+
+    /// A response that takes several rounds, with parity for lost packets. Responses that leave
+    /// no room for parity under the RS GF(2^8) limit go without.
+    fn split(data: &[u8]) -> PendingResponseState {
+        let usable = Self::usable_per_fragment();
+        let shards = data.len().div_ceil(usable);
+        let parity = (shards.div_ceil(DATA_PER_PARITY) + RETRY_PARITY)
+            .min(fec::MAX_TOTAL_SHARDS.saturating_sub(shards));
+        let chunks: Vec<Vec<u8>> = data.chunks(usable).map(<[u8]>::to_vec).collect();
+        let encoded = fec::pad_to_uniform(&chunks)
+            .and_then(|(padded, _)| Ok((fec::encode_parity_shards(&padded, parity)?, padded)));
+
+        let mut state = PendingResponseState {
+            remaining_data: Vec::new(),
+            continuation: ContinuationState {
+                original_total_fragments: shards as u32,
+                fragments_already_sent: 0,
+                original_data_len: data.len(),
+                fec: None,
+            },
+        };
+        match encoded {
+            Ok((parity_shards, mut all)) => {
+                all.extend(parity_shards);
+                state.remaining_data = all.concat();
+                state.continuation.original_total_fragments = all.len() as u32;
+                state.continuation.fec = Some(FecInfo {
+                    data_shard_count: shards as u32,
+                    original_data_len: data.len() as u64,
+                });
+            }
+            Err(e) => {
+                debug!(data_shards = shards, error = %e, "Large response goes without parity");
+                state.remaining_data = data.to_vec();
+            }
+        }
+        state
     }
 
     /// Pack a single chunk into one SURB packet (used by streaming response path).
@@ -593,6 +550,9 @@ impl ResponsePacker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nox_core::models::payloads::decode_payload;
+    use nox_core::protocol::fragmentation::{Reassembler, ReassemblerConfig};
+    use nox_crypto::sphinx::lioness::lioness_decrypt;
     use nox_crypto::sphinx::PathHop;
     use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519SecretKey};
 
@@ -784,13 +744,87 @@ mod tests {
         assert_eq!(result.packets.len(), 4);
         let pending = result.remaining.expect("should have remaining state");
         assert_eq!(pending.continuation.fragments_already_sent, 3);
-        assert_eq!(pending.continuation.original_total_fragments, d as u32);
+        assert_eq!(pending.data_fragments_left(), d - 3);
         assert_eq!(pending.continuation.original_data_len, data.len());
 
-        let surbs2 = make_test_surbs(d);
-        let result2 = packer.pack_continuation(42, &pending, surbs2).unwrap();
+        let result2 = packer
+            .pack_continuation(42, &pending, make_test_surbs(d - 3))
+            .unwrap();
         assert_eq!(result2.packets.len(), d - 3);
-        assert!(result2.remaining.is_none());
+        let parity = result2.remaining.expect("parity is kept");
+        assert_eq!(parity.data_fragments_left(), 0);
+
+        let result3 = packer
+            .pack_continuation(42, &parity, make_test_surbs(100))
+            .unwrap();
+        assert_eq!(
+            d + result3.packets.len(),
+            parity.continuation.original_total_fragments as usize
+        );
+        assert!(result3.remaining.is_none());
+    }
+
+    /// Packs `data` in rounds of the given numbers of SURBs, loses the packets at the positions
+    /// in `lost`, and reassembles the rest as the client does.
+    fn deliver(data: &[u8], rounds: &[usize], lost: &[usize]) -> Option<Vec<u8>> {
+        let packer = ResponsePacker::new();
+        let mut reassembler = Reassembler::new(ReassemblerConfig::default());
+        let mut state = None;
+        let mut position = 0;
+        for &count in rounds {
+            let (surbs, recoveries): (Vec<_>, Vec<_>) = (0..count).map(|_| v2_surb()).unzip();
+            let result = match &state {
+                None => packer.pack_response(7, data, surbs),
+                Some(state) => packer.pack_continuation(7, state, surbs),
+            }
+            .expect("pack");
+            state = result.remaining;
+            for (packed, recovery) in result.packets.iter().zip(&recoveries) {
+                position += 1;
+                if lost.contains(&(position - 1)) {
+                    continue;
+                }
+                let mut packet = body(packed).to_vec();
+                lioness_decrypt(&recovery.layer_keys[0], &mut packet);
+                let payload = recovery.decrypt(&packet).expect("reply");
+                if let RelayerPayload::ServiceResponse { fragment, .. } =
+                    decode_payload(&payload).expect("payload")
+                {
+                    if let Some(done) = reassembler.add_fragment(fragment).expect("fragment") {
+                        return Some(done);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_large_response_survives_lost_packets() {
+        let data: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        let d = ResponsePacker::new().surbs_needed(data.len());
+        // The first round carries 6 data fragments and the distress signal.
+        assert_eq!(deliver(&data, &[7, d - 6], &[]), Some(data.clone()));
+        assert_eq!(deliver(&data, &[7, d - 6], &[2]), None);
+        assert_eq!(
+            deliver(&data, &[7, d - 6 + 2], &[2, 9]),
+            Some(data.clone()),
+            "spare SURBs carry parity"
+        );
+        assert_eq!(
+            deliver(&data, &[7, d - 6, 4], &[0, 2, 8, 9]),
+            Some(data.clone()),
+            "a client that asks again gets parity"
+        );
+    }
+
+    #[test]
+    fn a_response_too_large_for_parity_still_arrives() {
+        let data = vec![7u8; 256 * RESPONSE_FRAGMENT_DATA_SIZE];
+        let state = ResponsePacker::split(&data);
+        assert_eq!(state.continuation.original_total_fragments, 256);
+        assert!(state.continuation.fec.is_none());
+        assert_eq!(state.remaining_data, data);
     }
 
     fn v2_surb() -> (Surb, nox_crypto::SurbRecovery) {
@@ -956,9 +990,10 @@ mod tests {
         let p2 = r2.remaining.expect("round 2 should have remaining");
         assert_eq!(p2.continuation.fragments_already_sent, 4);
 
-        let surbs = make_test_surbs(d);
+        let surbs = make_test_surbs(d - 4);
         let r3 = packer.pack_continuation(7, &p2, surbs).unwrap();
-        assert!(r3.remaining.is_none(), "round 3 should complete delivery");
+        let left = r3.remaining.expect("parity is kept");
+        assert_eq!(left.data_fragments_left(), 0, "round 3 completes delivery");
         assert_eq!(r3.packets.len(), d - 4);
     }
 }

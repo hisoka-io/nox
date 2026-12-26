@@ -197,7 +197,8 @@ concurrency limit. A full lane drops new payloads and counts them in
 
 A large response that runs out of SURBs waits at the exit until the client sends more
 (`ReplenishSurbs`), and SURBs that arrive first are kept for it. Both stores are filled by
-anonymous clients, so each is capped; at a cap the oldest entry is dropped.
+anonymous clients, so each is capped; at a cap the oldest entry is dropped, responses with only
+parity left first.
 
 | Field | Default | Description |
 |---|---|---|
