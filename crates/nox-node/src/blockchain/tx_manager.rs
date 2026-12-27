@@ -22,11 +22,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 const KEY_NONCE_LOCAL: &[u8] = b"nonce:local";
 const MONITOR_INTERVAL_SECS: u64 = 12;
+/// A paid transaction gets a higher bid this long after its last one. A quote lives for about
+/// half a minute, so the bid rises while the quote still holds.
+const BUMP_AGE_SECS: u64 = 10;
+/// The same for a transaction without a stored quote, and for a cancellation.
 const REPLACEMENT_AGE_SECS: u64 = 60;
+/// A transaction that waits for this long holds up every later one: no new quotes until it ends.
+const STALL_AGE_SECS: u64 = 60;
+/// A cancellation bids at most this many times the network's gas price.
+const MAX_CANCEL_PRICE_FACTOR: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmittedTransaction {
@@ -82,6 +90,8 @@ pub struct TransactionManager {
     metrics: MetricsService,
     replacement_step_bps: u32,
     submission_blocked: AtomicBool,
+    /// The oldest transaction has been waiting for longer than [`STALL_AGE_SECS`].
+    stalled: AtomicBool,
     cancel_token: CancellationToken,
 }
 
@@ -90,10 +100,11 @@ impl TransactionManager {
         self.storage.clone()
     }
 
-    /// True while an unresolved outbox transaction pauses new paid submissions.
+    /// True while an unresolved or stalled outbox transaction pauses new quotes and paid
+    /// submissions.
     #[must_use]
     pub fn is_submission_blocked(&self) -> bool {
-        self.submission_blocked.load(Ordering::SeqCst)
+        self.submission_blocked.load(Ordering::SeqCst) || self.stalled.load(Ordering::SeqCst)
     }
 
     fn block_submissions(&self) {
@@ -120,6 +131,7 @@ impl TransactionManager {
             metrics,
             replacement_step_bps,
             submission_blocked: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
             cancel_token: CancellationToken::new(),
         };
         manager.hydrate_from_storage().await?;
@@ -260,25 +272,10 @@ impl TransactionManager {
                         .lock()
                         .insert(transaction.nonce, DecodedTransaction::V2(transaction));
                 }
-                Err(OutboxBroadcastError::Uncertain { .. }) => {
-                    if let Some(status) = self.reconcile_hashes(&transaction).await? {
-                        transaction.status = status;
-                        transaction.last_update_at = unix_now()?;
-                        self.storage.persist_v2_durably(&transaction).await?;
-                        let mut pending = self.pending_txs.lock();
-                        pending.remove(&transaction.nonce);
-                        self.metrics.eth_tx_pending.set(pending.len() as i64);
-                    } else {
-                        self.block_submissions();
-                        warn!("prepared transaction nonce is consumed but no stored hash is confirmed");
-                    }
-                }
-                Err(OutboxBroadcastError::Rejected { .. }) => {
-                    self.block_submissions();
-                    warn!("prepared transaction received a pre-acceptance rejection; nonce remains reserved");
-                }
                 Err(
-                    error @ (OutboxBroadcastError::NonceTooLow
+                    error @ (OutboxBroadcastError::Uncertain { .. }
+                    | OutboxBroadcastError::Rejected { .. }
+                    | OutboxBroadcastError::NonceTooLow
                     | OutboxBroadcastError::ReplacementUnderpriced),
                 ) => match self.resolve_nonce_conflict(&transaction).await {
                     NonceConflict::Terminal(status) => {
@@ -299,8 +296,14 @@ impl TransactionManager {
                         warn!(
                             nonce = transaction.nonce,
                             error = %error,
-                            "prepared transaction nonce is held by another transaction; waiting for it to settle"
+                            "prepared transaction is not accepted yet; its nonce stays reserved"
                         );
+                        if self.quote_is_over(&transaction).await? {
+                            let nonce = transaction.nonce;
+                            if let Err(error) = self.cancel(transaction).await {
+                                warn!(nonce, error = %error, "cancellation failed; trying again");
+                            }
+                        }
                     }
                 },
             }
@@ -673,33 +676,120 @@ impl TransactionManager {
                     if matches!(
                         transaction.status,
                         TxStatusV2::Submitted | TxStatusV2::Replaced
-                    ) && wall_timestamp.saturating_sub(transaction.last_update_at)
-                        > REPLACEMENT_AGE_SECS =>
+                    ) =>
                 {
                     Some(transaction.clone())
                 }
                 _ => None,
             })
             .collect();
-        for mut transaction in candidates {
-            if let Some(status) = self.reconcile_hashes(&transaction).await? {
-                transaction.status = status;
-                transaction.last_update_at = wall_timestamp;
-                self.storage.persist_v2_durably(&transaction).await?;
-                let mut pending = self.pending_txs.lock();
-                pending.remove(&transaction.nonce);
-                self.metrics.eth_tx_pending.set(pending.len() as i64);
-                continue;
+        for transaction in candidates {
+            let nonce = transaction.nonce;
+            if let Err(error) = self.follow_up(transaction, wall_timestamp).await {
+                error!(nonce, "transaction follow-up failed: {error}");
             }
+        }
+        self.refresh_submission_block();
+        Ok(())
+    }
+
+    /// Settles a broadcast transaction that was mined. Otherwise raises its bid while its quote
+    /// holds, and cancels it afterwards.
+    async fn follow_up(
+        &self,
+        mut transaction: PendingTransactionV2,
+        now: u64,
+    ) -> Result<(), InfrastructureError> {
+        if let Some(status) = self.reconcile_hashes(&transaction).await? {
+            transaction.status = status;
+            transaction.last_update_at = now;
+            self.storage.persist_v2_durably(&transaction).await?;
+            let mut pending = self.pending_txs.lock();
+            pending.remove(&transaction.nonce);
+            self.metrics.eth_tx_pending.set(pending.len() as i64);
+            return Ok(());
+        }
+        let age = now.saturating_sub(transaction.last_update_at);
+        let quote = self.storage.load_quote(transaction.execution_id).await?;
+        if self.is_cancellation(&transaction) {
+            if age > REPLACEMENT_AGE_SECS {
+                self.cancel(transaction).await?;
+            }
+        } else if self.quote_is_over(&transaction).await? {
+            self.cancel(transaction).await?;
+        } else if age > quote.map_or(REPLACEMENT_AGE_SECS, |_| BUMP_AGE_SECS) {
             self.replace(transaction).await?;
         }
         Ok(())
     }
 
-    async fn replace(
+    /// Whether the quote behind `transaction` has expired: the entry point would revert it at
+    /// the exit's cost. False without a stored quote.
+    async fn quote_is_over(
         &self,
-        mut transaction: PendingTransactionV2,
-    ) -> Result<(), InfrastructureError> {
+        transaction: &PendingTransactionV2,
+    ) -> Result<bool, InfrastructureError> {
+        let Some(quote) = self.storage.load_quote(transaction.execution_id).await? else {
+            return Ok(false);
+        };
+        let valid_until = quote.quote.valid_until_unix;
+        // A chain that makes no blocks keeps an old timestamp; its next block will not.
+        Ok(valid_until <= unix_now()?
+            || self
+                .executor
+                .latest_block_timestamp()
+                .await
+                .is_ok_and(|timestamp| valid_until <= timestamp))
+    }
+
+    /// Whether `transaction` is by now an empty transfer from the exit wallet to itself. A paid
+    /// transaction goes to the entry point.
+    fn is_cancellation(&self, transaction: &PendingTransactionV2) -> bool {
+        transaction.to == format!("{:?}", self.executor.address())
+    }
+
+    /// Takes the nonce of `transaction` with an empty transfer to the exit wallet, so later
+    /// transactions can be mined. If the original is mined after all, its receipt still counts.
+    async fn cancel(&self, transaction: PendingTransactionV2) -> Result<(), InfrastructureError> {
+        let current_price = parse_decimal_u256(&transaction.gas_price).map_err(|error| {
+            InfrastructureError::Database(format!("stored gas price is invalid: {error}"))
+        })?;
+        let network = self.executor.get_gas_price().await?;
+        let mut highest = network.saturating_mul(U256::from(MAX_CANCEL_PRICE_FACTOR));
+        if !self.is_cancellation(&transaction) {
+            // The first cancellation has to outbid the paid transaction, whatever it bids.
+            highest = highest.max(current_price.saturating_mul(U256::from(3)));
+        }
+        let Some(price) =
+            replacement_price(current_price, network, highest, self.replacement_step_bps)?
+        else {
+            self.rebroadcast(&transaction).await;
+            return Ok(());
+        };
+        let own = self.executor.address();
+        let estimated = self.executor.estimate_gas(own, Bytes::new()).await?;
+        let gas_limit = U256::from(estimated.saturating_add(estimated / 4));
+        warn!(
+            nonce = transaction.nonce,
+            "paid transaction outlived its quote; cancelling it"
+        );
+        self.rebid(transaction, own, Bytes::new(), gas_limit, price, price)
+            .await
+    }
+
+    /// Sends the stored bytes again, for an RPC that no longer holds them.
+    async fn rebroadcast(&self, transaction: &PendingTransactionV2) {
+        if let Err(error) = self
+            .executor
+            .broadcast_outbox_raw_signed_tx(&transaction.raw_signed_tx)
+            .await
+        {
+            debug!(nonce = transaction.nonce, error = %error, "rebroadcast not accepted");
+        }
+    }
+
+    /// Raises the bid of `transaction` by one step. At its ceiling the same bytes go out again.
+    async fn replace(&self, transaction: PendingTransactionV2) -> Result<(), InfrastructureError> {
         let decoded = decode_raw(
             &transaction,
             self.executor.address(),
@@ -722,16 +812,38 @@ impl TransactionManager {
             self.replacement_step_bps,
         )?
         else {
+            self.rebroadcast(&transaction).await;
             return Ok(());
         };
+        self.rebid(
+            transaction,
+            decoded.to,
+            decoded.data,
+            decoded.gas_limit,
+            required,
+            maximum_price,
+        )
+        .await
+    }
+
+    /// Signs a new transaction for the nonce of `transaction`, stores it and broadcasts it.
+    async fn rebid(
+        &self,
+        mut transaction: PendingTransactionV2,
+        to: Address,
+        data: Bytes,
+        gas_limit: U256,
+        gas_price: U256,
+        maximum_price: U256,
+    ) -> Result<(), InfrastructureError> {
         let raw = self
             .executor
             .sign_legacy_transaction(
-                decoded.to,
-                decoded.data,
+                to,
+                data.clone(),
                 U256::from(transaction.nonce),
-                decoded.gas_limit,
-                required,
+                gas_limit,
+                gas_price,
             )
             .await?;
         let prior_hash = transaction.tx_hash.clone();
@@ -742,7 +854,11 @@ impl TransactionManager {
             .ok_or_else(|| {
                 InfrastructureError::Blockchain("replacement attempt counter overflow".to_string())
             })?;
-        transaction.gas_price = required.to_string();
+        transaction.to = format!("{to:?}");
+        transaction.data_hash = keccak256(&data).0;
+        transaction.gas_limit = gas_limit.to_string();
+        transaction.gas_price = gas_price.to_string();
+        transaction.maximum_fee_per_gas = maximum_price.to_string();
         transaction.raw_signed_tx = raw.to_vec();
         transaction.tx_hash = format!("{:?}", keccak256(&raw));
         transaction.last_update_at = unix_now()?;
@@ -818,9 +934,18 @@ impl TransactionManager {
         });
         self.submission_blocked
             .store(has_unresolved, Ordering::SeqCst);
+        let now = unix_now().unwrap_or(0);
+        let stalled = self.pending_txs.lock().values().any(|record| {
+            matches!(
+                record,
+                DecodedTransaction::V2(transaction)
+                    if now.saturating_sub(transaction.first_sent_at) > STALL_AGE_SECS
+            )
+        });
+        self.stalled.store(stalled, Ordering::SeqCst);
         self.metrics
             .eth_submission_blocked
-            .set(i64::from(has_unresolved));
+            .set(i64::from(has_unresolved || stalled));
     }
 
     async fn reconcile_hashes(
@@ -832,7 +957,12 @@ impl TransactionManager {
         {
             let hash = parse_hash(encoded_hash)?;
             if let Some(receipt) = self.executor.get_transaction_receipt(hash).await? {
-                let (succeeded, loss) = sponsored_receipt_outcome(&receipt)?;
+                let cancelled = receipt.to == Some(self.executor.address());
+                let (succeeded, loss) = if cancelled {
+                    (false, receipt_cost(&receipt)?)
+                } else {
+                    sponsored_receipt_outcome(&receipt)?
+                };
                 if let Some(quote) = self.storage.load_quote(transaction.execution_id).await? {
                     if quote.status == QuoteStatusV2::Outstanding {
                         return Err(InfrastructureError::Database(
@@ -843,10 +973,10 @@ impl TransactionManager {
                     self.storage
                         .finalize_quote_durably(
                             transaction.execution_id,
-                            if succeeded {
-                                QuoteStatusV2::Confirmed
-                            } else {
-                                QuoteStatusV2::Reverted
+                            match (cancelled, succeeded) {
+                                (true, _) => QuoteStatusV2::Rejected,
+                                (false, true) => QuoteStatusV2::Confirmed,
+                                (false, false) => QuoteStatusV2::Reverted,
                             },
                             loss,
                             unix_now()?,
@@ -859,7 +989,12 @@ impl TransactionManager {
                         ("type".into(), "paid_v2".into()),
                         (
                             "result".into(),
-                            if succeeded { "mined" } else { "reverted" }.into(),
+                            match (cancelled, succeeded) {
+                                (true, _) => "cancelled",
+                                (false, true) => "mined",
+                                (false, false) => "reverted",
+                            }
+                            .into(),
                         ),
                     ])
                     .inc();
@@ -890,11 +1025,15 @@ fn sponsored_receipt_outcome(
     if receipt.status() {
         return Ok((true, U256::ZERO));
     }
+    receipt_cost(receipt).map(|loss| (false, loss))
+}
+
+/// What the exit wallet paid for a mined transaction.
+fn receipt_cost(receipt: &TransactionReceipt) -> Result<U256, InfrastructureError> {
     U256::from(receipt.gas_used)
         .checked_mul(U256::from(receipt.effective_gas_price))
-        .map(|loss| (false, loss))
         .ok_or_else(|| {
-            InfrastructureError::Blockchain("reverted sponsored receipt cost overflow".to_string())
+            InfrastructureError::Blockchain("sponsored receipt cost overflow".to_string())
         })
 }
 

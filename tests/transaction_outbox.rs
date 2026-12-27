@@ -1434,3 +1434,201 @@ async fn nonce_consumed_at_broadcast_releases_quote_and_unblocks() {
     assert!(!manager.is_submission_blocked());
     assert_eq!(metrics.eth_submission_blocked.get(), 0);
 }
+
+/// A manager with a monitor on `anvil`, and the store behind both.
+struct Exit {
+    executor: Arc<ChainExecutor>,
+    repository: Arc<NodeStore>,
+    metrics: MetricsService,
+    manager: Arc<TransactionManager>,
+    monitor: tokio::task::JoinHandle<()>,
+}
+
+impl Exit {
+    async fn start(anvil: &AnvilInstance) -> Self {
+        let mut config = NoxConfig::default();
+        config.eth_rpc_url = anvil.endpoint();
+        config.chain_id = anvil.chain_id();
+        config.eth_wallet_private_key = hex::encode(anvil.keys()[0].to_bytes());
+        let executor = Arc::new(ChainExecutor::new(&config).await.unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        let repository = Arc::new(NodeStore::new(directory.keep()).unwrap());
+        let metrics = MetricsService::new();
+        let manager = Arc::new(
+            TransactionManager::new(
+                executor.clone(),
+                repository.clone(),
+                metrics.clone(),
+                nox_node::config::DEFAULT_REPLACEMENT_STEP_BPS,
+            )
+            .await
+            .unwrap(),
+        );
+        let monitor = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.run_monitor().await }
+        });
+        Self {
+            executor,
+            repository,
+            metrics,
+            manager,
+            monitor,
+        }
+    }
+
+    /// Submits a transaction whose quote holds until `valid_until`.
+    async fn submit(&self, id: u8, valid_until: u64, plan: TransactionPlan) -> bool {
+        let mut quote = quote_record([id; 32]);
+        quote.quote.valid_until_unix = valid_until;
+        self.repository
+            .create_quote_durably(&quote, 10, 1_000_000, U256::from(u64::MAX), 3_600, 1)
+            .await
+            .unwrap();
+        self.repository
+            .take_quote_durably(quote.execution_id, 2)
+            .await
+            .unwrap();
+        self.manager
+            .submit_planned(
+                quote.execution_id,
+                Address::with_last_byte(99),
+                Bytes::new(),
+                plan,
+            )
+            .await
+            .is_ok()
+    }
+
+    async fn quote_status(&self, id: u8) -> QuoteStatusV2 {
+        let quote = self.repository.load_quote([id; 32]).await.unwrap();
+        quote.unwrap().status
+    }
+}
+
+impl Drop for Exit {
+    fn drop(&mut self) {
+        self.monitor.abort();
+    }
+}
+
+fn plan_with(gas_limit: u64, maximum_fee_per_gas: u64) -> TransactionPlan {
+    TransactionPlan {
+        gas_limit: U256::from(gas_limit),
+        maximum_fee_per_gas: U256::from(maximum_fee_per_gas),
+        ..small_plan()
+    }
+}
+
+/// The RPC refuses a stored transaction for good. Once its quote is over an empty transfer takes
+/// its nonce, and the next paid transaction goes through.
+#[tokio::test]
+async fn a_refused_transaction_makes_way_after_its_quote() {
+    let anvil = Anvil::new().spawn();
+    let exit = Exit::start(&anvil).await;
+    assert!(!exit.submit(1, 3, plan_with(1, 3_000_000_000)).await);
+    assert!(exit.manager.is_submission_blocked());
+
+    run_monitor_pass(&exit.metrics).await;
+    run_monitor_pass(&exit.metrics).await;
+
+    assert_eq!(exit.quote_status(1).await, QuoteStatusV2::Rejected);
+    let record = stored_v2(&exit.repository, 0).await;
+    assert_eq!(record.status, TxStatusV2::Failed);
+    assert_eq!(record.to, format!("{:?}", exit.executor.address()));
+    let loss = nox_core::IStorageRepository::get(exit.repository.as_ref(), b"quote:rolling-loss")
+        .await
+        .unwrap();
+    assert!(loss.is_some(), "the gas of the cancellation counts as loss");
+    assert!(!exit.manager.is_submission_blocked());
+    assert!(exit.submit(2, u64::MAX, small_plan()).await);
+}
+
+/// A transaction nobody mines is cancelled when its quote ends, not bid up further.
+#[tokio::test]
+async fn an_unmined_transaction_is_cancelled_after_its_quote() {
+    let anvil = Anvil::new().arg("--no-mining").spawn();
+    let exit = Exit::start(&anvil).await;
+    assert!(exit.submit(1, 3, small_plan()).await);
+    run_monitor_pass(&exit.metrics).await;
+    let record = stored_v2(&exit.repository, 0).await;
+    assert_eq!(record.to, format!("{:?}", exit.executor.address()));
+    assert_eq!(record.status, TxStatusV2::Replaced);
+    assert_eq!(record.prior_transaction_hashes.len(), 1);
+}
+
+/// While its quote holds, a waiting transaction bids higher after ten seconds. At its ceiling
+/// the same bytes go out again, for an RPC that lost them, and new quotes pause.
+#[tokio::test]
+async fn a_waiting_transaction_is_bid_up_early_and_sent_again_at_its_ceiling() {
+    let anvil = Anvil::new().arg("--no-mining").spawn();
+    let exit = Exit::start(&anvil).await;
+    assert!(exit.submit(1, u64::MAX, small_plan()).await);
+    let age = |mut record: PendingTransactionV2, seconds: u64| {
+        record.last_update_at -= seconds;
+        record.first_sent_at -= seconds;
+        record
+    };
+    let record = age(stored_v2(&exit.repository, 0).await, 11);
+    exit.repository.persist_v2_durably(&record).await.unwrap();
+    let endpoint = anvil.endpoint();
+    let rpc = |method: &'static str| {
+        let request = reqwest::Client::new()
+            .post(&endpoint)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": method, "params": []
+            }));
+        async move {
+            let answer = request.send().await.unwrap();
+            answer.json::<serde_json::Value>().await.unwrap()["result"].clone()
+        }
+    };
+
+    // A second manager reads the aged record.
+    let metrics = MetricsService::new();
+    let manager = Arc::new(
+        TransactionManager::new(
+            exit.executor.clone(),
+            exit.repository.clone(),
+            metrics.clone(),
+            nox_node::config::DEFAULT_REPLACEMENT_STEP_BPS,
+        )
+        .await
+        .unwrap(),
+    );
+    exit.monitor.abort();
+    let monitor = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_monitor().await }
+    });
+    run_monitor_pass(&metrics).await;
+    let record = stored_v2(&exit.repository, 0).await;
+    assert_eq!(record.gas_price, "2400000000", "one step up");
+    monitor.abort();
+
+    let mut record = age(record, 100);
+    record.maximum_fee_per_gas.clone_from(&record.gas_price);
+    exit.repository.persist_v2_durably(&record).await.unwrap();
+    let metrics = MetricsService::new();
+    let manager = Arc::new(
+        TransactionManager::new(
+            exit.executor.clone(),
+            exit.repository.clone(),
+            metrics.clone(),
+            nox_node::config::DEFAULT_REPLACEMENT_STEP_BPS,
+        )
+        .await
+        .unwrap(),
+    );
+    rpc("anvil_dropAllTransactions").await;
+    assert_eq!(rpc("txpool_status").await["pending"], "0x0");
+    let monitor = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_monitor().await }
+    });
+    run_monitor_pass(&metrics).await;
+    assert_eq!(rpc("txpool_status").await["pending"], "0x1");
+    assert_eq!(stored_v2(&exit.repository, 0).await.tx_hash, record.tx_hash);
+    assert!(manager.is_submission_blocked(), "new quotes wait");
+    monitor.abort();
+}

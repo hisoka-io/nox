@@ -24,6 +24,9 @@ use thiserror::Error;
 use tracing::{debug, warn};
 
 /// Max RPC timeout for broadcast operations (matches RPC handler timeout).
+/// Most calldata of a paid transaction. Ethereum nodes take transactions up to 128 KiB; the
+/// signature and the other fields need about 130 bytes of that.
+const MAX_PAID_CALLDATA_BYTES: usize = 128 * 1024 - 256;
 const BROADCAST_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 const DEFAULT_BROADCAST_METHOD: &str = "eth_sendRawTransaction";
@@ -1341,7 +1344,7 @@ fn validate_paid_v2_request(
     if request.execution_id == [0_u8; 32] {
         return Err(nox_core::PaidTransactionRejectionCodeV2::MalformedRequest);
     }
-    if request.calldata.len() > maximum_calldata_bytes {
+    if request.calldata.len() > maximum_calldata_bytes.min(MAX_PAID_CALLDATA_BYTES) {
         return Err(nox_core::PaidTransactionRejectionCodeV2::GasCapExceeded);
     }
     Ok(())
@@ -1816,6 +1819,23 @@ mod paid_control_flow_tests {
         assert_eq!(
             validate_paid_v2_request(&expired, 421_614, entry_point, 1_799_999_999, 64),
             Err(nox_core::PaidTransactionRejectionCodeV2::ExpiredQuote),
+        );
+    }
+
+    /// A signed transaction above 128 KiB is refused by Ethereum nodes, whatever the exit's own
+    /// broadcast limit says.
+    #[test]
+    fn paid_calldata_leaves_room_for_a_transaction_nodes_accept() {
+        let mut request = paid_v2_request();
+        let entry_point = Address::from_slice(&request.entry_point);
+        let mut check = |bytes| {
+            request.calldata = vec![0; bytes];
+            validate_paid_v2_request(&request, 421_614, entry_point, 1_799_999_999, 262_144)
+        };
+        assert!(check(130_000).is_ok());
+        assert_eq!(
+            check(131_072),
+            Err(nox_core::PaidTransactionRejectionCodeV2::GasCapExceeded),
         );
     }
 
