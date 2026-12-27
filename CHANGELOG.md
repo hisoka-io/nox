@@ -10,7 +10,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 - Upgrade one node at a time; configuration files from rc.16 load as they are. The Sphinx wire, fragment, FEC and
   SURB formats stay as in rc.16. A node with `/nox/packet/2` and one without link over `/nox/packet/1`.
 - The replay filter has a new size, so the first start logs a size mismatch for `bloom.bin` and begins a new one.
-- New P2P identity files get mode 0600. Run `chmod 600` once on the file of an existing node to match.
+- New P2P identity files get mode 0600. To match on an existing node, give the file to the user that the node runs as
+  first (`10001:10001` in the container), then run `chmod 600` on it.
 
 ### Added
 
