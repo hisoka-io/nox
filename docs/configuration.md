@@ -142,6 +142,7 @@ other peer is in one of three reputation tiers: Unknown, Trusted, Penalized.
 | `allowed_domains` | `null` (open) | Domain allowlist |
 | `allow_private_ips` | `false` | **Never enable in production** |
 | `request_timeout_secs` | `10` | Proxy timeout |
+| `silence_timeout_secs` | `10` | Longest silence of an upstream: until its response headers, and between two parts of the body |
 | `max_response_bytes` | `1048576` | Max response (1 MB) |
 | `pool_idle_timeout_secs` | `600` | How long an idle upstream connection stays pooled |
 | `http2_keep_alive_interval_secs` | `30` | HTTP/2 PING interval on upstream connections, also while idle (0 = off) |
@@ -182,15 +183,17 @@ least 1. The 15 s proxy timeouts of the exit's RPC and broadcast services still 
 
 ### `[exit_workers]` (exit node)
 
-Decoded exit payloads go to one of five lanes, each with its own bounded queue and
-concurrency limit. A full lane drops new payloads and counts them in
-`nox_exit_payloads_dropped_total{lane,reason}`; the other lanes keep running.
+Decoded exit payloads go to one of six lanes, each with its own bounded queue and
+concurrency limit. A full lane turns new payloads away and counts them in
+`nox_exit_payloads_dropped_total{lane,reason}`; the other lanes keep running. HTTP, RPC and broadcast
+requests that are turned away, or that waited more than 10 s in the queue, get a "busy" answer.
 
 | Field | Default | Lane |
 |---|---|---|
 | `paid_concurrency` | `4` | Paid transaction submissions |
 | `quote_concurrency` | `8` | Paid quote requests |
-| `proxy_concurrency` | `32` | HTTP, RPC and signed-transaction broadcast |
+| `proxy_concurrency` | `32` | HTTP and RPC |
+| `broadcast_concurrency` | `8` | Signed-transaction broadcasts; at most half of them to one destination |
 | `control_concurrency` | `16` | Echo and cover traffic |
 | `tunnel_concurrency` | `64` | TLS tunnel requests (checked, then handed to the tunnel's own task) |
 | `queue_capacity` | `256` | Payloads waiting per lane |
@@ -253,6 +256,7 @@ tunnels, `QuoteCapacityExceeded` marked retryable on quotes).
 | Field | Default | Description |
 |---|---|---|
 | `destination_per_sec` / `destination_burst` | 20 / 200 | Token bucket per destination host. 0 disables it |
+| `destination_concurrency` | `8` | HTTP and RPC proxy requests in flight to one destination host, twice as many to one address. More get a "busy" answer. 0 disables it |
 | `credential_per_min` / `credential_burst` | 12 / 12 | Token bucket per payment credential for paid quotes. 0 disables it |
 | `max_tracked` | `65536` | Keys held per limit. A key whose bucket has refilled is dropped (`nox_exit_rate_limit_tracked{scope}`); when the table is full of keys still refilling, a new key passes untracked and is counted in `nox_exit_rate_limit_untracked_total{scope}` |
 

@@ -225,6 +225,7 @@ prune_interval_seconds = 60
 # allowed_domains = ["api.example.com"]
 allow_private_ips = false
 request_timeout_secs = 10
+silence_timeout_secs = 10         # longest silence of an upstream
 max_response_bytes = 1048576      # 1 MB
 # Upstream connection warmth (exit node)
 # pool_idle_timeout_secs = 600
@@ -278,6 +279,7 @@ ws_max_subscriptions = 65536
 paid_concurrency = 4
 quote_concurrency = 8
 proxy_concurrency = 32
+broadcast_concurrency = 8
 control_concurrency = 16
 tunnel_concurrency = 64
 queue_capacity = 256
@@ -324,6 +326,7 @@ session_queue = 8
 [exit_limits]
 destination_per_sec = 20
 destination_burst = 200
+destination_concurrency = 8       # HTTP and RPC requests in flight to one host; more get a "busy" answer
 credential_per_min = 12
 credential_burst = 12
 max_tracked = 65536                  # per limit; refilled entries are dropped

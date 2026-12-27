@@ -3,7 +3,7 @@
 use crate::config::{ExitWorkerConfig, FragmentationConfig};
 use crate::services::handlers::echo::EchoHandler;
 use crate::services::handlers::ethereum::EthereumHandler;
-use crate::services::handlers::http::HttpHandler;
+use crate::services::handlers::http::{HttpHandler, EXIT_BUSY};
 use crate::services::handlers::rpc::RpcHandler;
 use crate::services::handlers::traffic::TrafficHandler;
 use crate::services::handlers::tunnel::TunnelHandler;
@@ -25,7 +25,7 @@ use nox_core::IEventPublisher;
 use nox_crypto::sphinx::surb::Surb;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -68,21 +68,36 @@ pub enum ExitLane {
     Paid,
     /// Paid quote requests.
     Quote,
-    /// HTTP, RPC and signed-transaction broadcast proxying.
+    /// HTTP and RPC proxying.
     Proxy,
+    /// Signed-transaction broadcasts.
+    Broadcast,
     /// Echo and cover traffic.
     Control,
     /// End-to-end TLS tunnel requests.
     Tunnel,
 }
 
+/// Number of [`ExitLane`]s.
+const LANES: usize = 6;
+
+/// A proxy or broadcast request that waited this long for a free worker gets a "busy" answer
+/// instead of a start its client no longer waits for.
+const MAX_QUEUE_WAIT: Duration = Duration::from_secs(10);
+
 impl ExitLane {
-    pub const ALL: [Self; 5] = [
+    /// Whether requests of this lane get a "busy" answer when it is full.
+    const fn answers_busy(self) -> bool {
+        matches!(self, Self::Proxy | Self::Broadcast)
+    }
+
+    pub const ALL: [Self; LANES] = [
         Self::Paid,
         Self::Quote,
         Self::Proxy,
         Self::Control,
         Self::Tunnel,
+        Self::Broadcast,
     ];
 
     #[must_use]
@@ -91,6 +106,7 @@ impl ExitLane {
             Self::Paid => "paid",
             Self::Quote => "quote",
             Self::Proxy => "proxy",
+            Self::Broadcast => "broadcast",
             Self::Control => "control",
             Self::Tunnel => "tunnel",
         }
@@ -103,6 +119,7 @@ impl ExitLane {
             Self::Proxy => 2,
             Self::Control => 3,
             Self::Tunnel => 4,
+            Self::Broadcast => 5,
         }
     }
 
@@ -111,6 +128,7 @@ impl ExitLane {
             Self::Paid => config.paid_concurrency,
             Self::Quote => config.quote_concurrency,
             Self::Proxy => config.proxy_concurrency,
+            Self::Broadcast => config.broadcast_concurrency,
             Self::Control => config.control_concurrency,
             Self::Tunnel => config.tunnel_concurrency,
         }
@@ -161,9 +179,8 @@ pub fn classify_payload(command: &RelayerPayload) -> ExitDispatch {
             };
             match tag {
                 SERVICE_REQUEST_ECHO => ExitDispatch::Lane(ExitLane::Control),
-                SERVICE_REQUEST_HTTP | SERVICE_REQUEST_RPC | SERVICE_REQUEST_BROADCAST => {
-                    ExitDispatch::Lane(ExitLane::Proxy)
-                }
+                SERVICE_REQUEST_HTTP | SERVICE_REQUEST_RPC => ExitDispatch::Lane(ExitLane::Proxy),
+                SERVICE_REQUEST_BROADCAST => ExitDispatch::Lane(ExitLane::Broadcast),
                 SERVICE_REQUEST_SUBMIT_TRANSACTION | SERVICE_REQUEST_PAID_TRANSACTION_V2 => {
                     ExitDispatch::Lane(ExitLane::Paid)
                 }
@@ -176,7 +193,13 @@ pub fn classify_payload(command: &RelayerPayload) -> ExitDispatch {
     }
 }
 
-type LaneJob = (String, RelayerPayload);
+struct LaneJob {
+    packet_id: String,
+    command: RelayerPayload,
+    queued_at: Instant,
+    /// Only answer with "busy": the lane of this request was full.
+    refuse: bool,
+}
 
 #[derive(Clone)]
 pub struct ExitService {
@@ -551,7 +574,12 @@ impl ExitService {
 
     /// Starts one bounded queue and worker per lane. Workers stop with the cancel token
     /// and finish once their jobs in flight have finished.
-    fn start_lanes(&self) -> ([mpsc::Sender<LaneJob>; 5], Vec<tokio::task::JoinHandle<()>>) {
+    fn start_lanes(
+        &self,
+    ) -> (
+        [mpsc::Sender<LaneJob>; LANES],
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
         let service = Arc::new(self.clone());
         let queue_capacity = self.workers.queue_capacity.max(1);
         let mut tasks = Vec::with_capacity(ExitLane::ALL.len());
@@ -582,27 +610,29 @@ impl ExitService {
             .exit_lane_inflight
             .get_or_create(&vec![("lane".to_string(), lane.as_str().to_string())])
             .clone();
-        drive_lane(
-            receiver,
-            concurrency,
-            cancel,
-            move |(packet_id, command)| {
-                let service = service.clone();
-                let inflight = inflight.clone();
-                inflight.inc();
-                async move {
-                    service.dispatch_payload(&packet_id, command).await;
-                    inflight.dec();
+        drive_lane(receiver, concurrency, cancel, move |job: LaneJob| {
+            let service = service.clone();
+            let inflight = inflight.clone();
+            inflight.inc();
+            async move {
+                if job.refuse {
+                    service.answer_busy(job.command).await;
+                } else if lane.answers_busy() && job.queued_at.elapsed() > MAX_QUEUE_WAIT {
+                    service.count_drop(lane, "queue_wait");
+                    service.answer_busy(job.command).await;
+                } else {
+                    service.dispatch_payload(&job.packet_id, job.command).await;
                 }
-            },
-        )
+                inflight.dec();
+            }
+        })
         .await;
         debug!(lane = lane.as_str(), "Exit lane stopped");
     }
 
     async fn route(
         &self,
-        lanes: &[mpsc::Sender<LaneJob>; 5],
+        lanes: &[mpsc::Sender<LaneJob>; LANES],
         packet_id: String,
         command: RelayerPayload,
     ) {
@@ -613,11 +643,72 @@ impl ExitService {
             }
             ExitDispatch::Lane(lane) => lane,
         };
-        let reason = match lanes[lane.index()].try_send((packet_id, command)) {
+        let job = LaneJob {
+            packet_id,
+            command,
+            queued_at: Instant::now(),
+            refuse: false,
+        };
+        let reason = match lanes[lane.index()].try_send(job) {
             Ok(()) => return,
-            Err(mpsc::error::TrySendError::Full(_)) => "queue_full",
+            Err(mpsc::error::TrySendError::Full(mut job)) => {
+                if lane.answers_busy() {
+                    job.refuse = true;
+                    // A full control lane leaves the request without an answer.
+                    let _ = lanes[ExitLane::Control.index()].try_send(job);
+                }
+                "queue_full"
+            }
             Err(mpsc::error::TrySendError::Closed(_)) => "lane_closed",
         };
+        self.count_drop(lane, reason);
+        debug!(
+            lane = lane.as_str(),
+            reason, "Exit payload dropped before dispatch"
+        );
+    }
+
+    /// Tells the client of an HTTP, RPC or broadcast request that this exit has no free place.
+    async fn answer_busy(&self, command: RelayerPayload) {
+        let RelayerPayload::AnonymousRequest { inner, reply_surbs } = command else {
+            return;
+        };
+        if reply_surbs.is_empty() {
+            return;
+        }
+        let answered = match decode_payload_limited(&inner, MAX_REASSEMBLED_PAYLOAD_SIZE) {
+            Ok(ServiceRequest::HttpRequest { .. }) => match &self.http_handler {
+                Some(http) => http.refuse_busy(reply_surbs).map_err(|e| e.to_string()),
+                None => return,
+            },
+            Ok(ServiceRequest::RpcRequest { id, .. }) => match &self.rpc_handler {
+                Some(rpc) => rpc.refuse_busy(id, reply_surbs).map_err(|e| e.to_string()),
+                None => return,
+            },
+            Ok(ServiceRequest::BroadcastSignedTransaction { .. }) => {
+                let Some(echo) = &self.echo_handler else {
+                    return;
+                };
+                let data = format!("tx_error:{EXIT_BUSY}").into_bytes();
+                match encode_payload(&ServiceRequest::Echo { data }) {
+                    Ok(inner) => echo
+                        .handle(
+                            "busy",
+                            &RelayerPayload::AnonymousRequest { inner, reply_surbs },
+                        )
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => return,
+        };
+        if let Err(error) = answered {
+            debug!(error = %error, "Failed to send a busy answer");
+        }
+    }
+
+    fn count_drop(&self, lane: ExitLane, reason: &str) {
         self.metrics
             .exit_payloads_dropped_total
             .get_or_create(&vec![
@@ -625,10 +716,6 @@ impl ExitService {
                 ("reason".to_string(), reason.to_string()),
             ])
             .inc();
-        debug!(
-            lane = lane.as_str(),
-            reason, "Exit payload dropped before dispatch"
-        );
     }
 
     async fn prune_stale_fragments(&self) {
@@ -1471,7 +1558,7 @@ mod tests {
                     rpc_url: None,
                     rpc_method: None,
                 },
-                ExitDispatch::Lane(ExitLane::Proxy),
+                ExitDispatch::Lane(ExitLane::Broadcast),
             ),
             (
                 ServiceRequest::ReplenishSurbs {

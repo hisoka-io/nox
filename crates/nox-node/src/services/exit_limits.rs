@@ -15,6 +15,7 @@ use crate::telemetry::metrics::MetricsService;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -244,6 +245,77 @@ impl KeyedRateLimiter {
     }
 }
 
+/// Proxy requests in flight per destination, so one slow destination cannot hold every slot
+/// of an exit. A request counts for its host name and for every address it may connect to;
+/// an address may hold twice as many, because several hosts can share one.
+pub struct DestinationSlots {
+    per_host: usize,
+    hasher: RandomState,
+    held: Mutex<HashMap<u64, usize>>,
+}
+
+/// A place taken in [`DestinationSlots`], free again when dropped.
+pub struct DestinationSlot {
+    slots: Arc<DestinationSlots>,
+    keys: Vec<u64>,
+}
+
+impl DestinationSlots {
+    /// `None` when `per_host` is 0 (no limit).
+    #[must_use]
+    pub fn new(per_host: usize) -> Option<Arc<Self>> {
+        (per_host > 0).then(|| {
+            Arc::new(Self {
+                per_host,
+                hasher: RandomState::new(),
+                held: Mutex::new(HashMap::new()),
+            })
+        })
+    }
+
+    /// A place for a request to `host` at `ips`, or `None` when the host or one of its
+    /// addresses holds its share already.
+    #[must_use]
+    pub fn take(self: &Arc<Self>, host: &str, ips: &[IpAddr]) -> Option<DestinationSlot> {
+        let host = self.hasher.hash_one(destination_key(host));
+        let limits: Vec<(u64, usize)> = std::iter::once((host, self.per_host))
+            .chain(
+                ips.iter()
+                    .map(|ip| (self.hasher.hash_one(ip), self.per_host * 2)),
+            )
+            .collect();
+        let mut held = self.held.lock();
+        if limits
+            .iter()
+            .any(|(key, limit)| held.get(key).is_some_and(|n| n >= limit))
+        {
+            return None;
+        }
+        let keys: Vec<u64> = limits.into_iter().map(|(key, _)| key).collect();
+        for key in &keys {
+            *held.entry(*key).or_insert(0) += 1;
+        }
+        Some(DestinationSlot {
+            slots: self.clone(),
+            keys,
+        })
+    }
+}
+
+impl Drop for DestinationSlot {
+    fn drop(&mut self) {
+        let mut held = self.slots.held.lock();
+        for key in &self.keys {
+            if let Some(n) = held.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    held.remove(key);
+                }
+            }
+        }
+    }
+}
+
 fn retry_after_ms(missing_tokens: f64, tokens_per_sec: f64) -> u64 {
     let ms = (missing_tokens / tokens_per_sec * 1000.0).ceil();
     if ms.is_finite() && ms >= 1.0 {
@@ -285,6 +357,7 @@ mod tests {
         ExitLimitsConfig {
             destination_per_sec: per_sec,
             destination_burst: burst,
+            destination_concurrency: 0,
             credential_per_min: per_sec,
             credential_burst: burst,
             max_tracked,
@@ -320,6 +393,26 @@ mod tests {
         let later = start + Duration::from_millis(100);
         assert!(limiter.check_at(b"rpc.example", "tunnel", later).is_ok());
         assert!(limiter.check_at(b"rpc.example", "tunnel", later).is_err());
+    }
+
+    #[test]
+    fn one_destination_holds_only_its_share_of_the_slots() {
+        let slots = DestinationSlots::new(2).expect("limit is enabled");
+        let (a, b): (IpAddr, IpAddr) = (
+            "203.0.113.1".parse().expect("ip"),
+            "203.0.113.2".parse().expect("ip"),
+        );
+        let first = slots.take("one.example", &[a]).expect("free");
+        let _second = slots.take("ONE.example.", &[a]).expect("free");
+        assert!(slots.take("one.example", &[b]).is_none(), "host share");
+        // Other names on the same address share the address's places.
+        let _third = slots.take("two.example", &[a]).expect("free");
+        let _fourth = slots.take("three.example", &[a, b]).expect("free");
+        assert!(slots.take("four.example", &[a]).is_none(), "address share");
+        assert!(slots.take("four.example", &[b]).is_some());
+        drop(first);
+        assert!(slots.take("four.example", &[a]).is_some());
+        assert!(DestinationSlots::new(0).is_none());
     }
 
     #[test]

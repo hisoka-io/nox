@@ -385,6 +385,10 @@ pub struct HttpConfig {
     pub allowed_domains: Option<Vec<String>>,
     pub allow_private_ips: bool,
     pub request_timeout_secs: u64,
+    /// Longest silence of an upstream: until its response headers, and between two parts of
+    /// the body.
+    #[serde(default = "default_http_silence_timeout_secs")]
+    pub silence_timeout_secs: u64,
     pub max_response_bytes: usize,
     /// How long an idle upstream connection stays pooled for reuse.
     #[serde(default = "default_http_pool_idle_timeout_secs")]
@@ -404,6 +408,10 @@ pub struct HttpConfig {
     /// first out).
     #[serde(default = "default_http_max_cached_hosts")]
     pub max_cached_hosts: usize,
+}
+
+fn default_http_silence_timeout_secs() -> u64 {
+    10
 }
 
 fn default_http_pool_idle_timeout_secs() -> u64 {
@@ -432,6 +440,7 @@ impl Default for HttpConfig {
             allowed_domains: None,
             allow_private_ips: false,
             request_timeout_secs: 10,
+            silence_timeout_secs: default_http_silence_timeout_secs(),
             max_response_bytes: 1024 * 1024,
             pool_idle_timeout_secs: default_http_pool_idle_timeout_secs(),
             http2_keep_alive_interval_secs: default_http2_keep_alive_interval_secs(),
@@ -629,8 +638,10 @@ pub struct ExitWorkerConfig {
     pub paid_concurrency: usize,
     /// Paid quote requests handled at once.
     pub quote_concurrency: usize,
-    /// HTTP, RPC and broadcast proxy requests handled at once.
+    /// HTTP and RPC proxy requests handled at once.
     pub proxy_concurrency: usize,
+    /// Signed-transaction broadcasts handled at once.
+    pub broadcast_concurrency: usize,
     /// Echo, cover and other cheap payloads handled at once.
     pub control_concurrency: usize,
     /// Tunnel requests checked and handed to their tunnel at once.
@@ -645,6 +656,7 @@ impl Default for ExitWorkerConfig {
             paid_concurrency: 4,
             quote_concurrency: 8,
             proxy_concurrency: 32,
+            broadcast_concurrency: 8,
             control_concurrency: 16,
             tunnel_concurrency: 64,
             queue_capacity: 256,
@@ -980,6 +992,8 @@ impl TunnelConfig {
 pub const DEFAULT_EXIT_DESTINATION_PER_SEC: u32 = 20;
 /// Default for `exit_limits.destination_burst`.
 pub const DEFAULT_EXIT_DESTINATION_BURST: u32 = 200;
+/// Default for `exit_limits.destination_concurrency`.
+pub const DEFAULT_EXIT_DESTINATION_CONCURRENCY: usize = 8;
 /// Default for `exit_limits.credential_per_min`.
 pub const DEFAULT_EXIT_CREDENTIAL_PER_MIN: u32 = 12;
 /// Default for `exit_limits.credential_burst`.
@@ -999,6 +1013,9 @@ pub struct ExitLimitsConfig {
     pub destination_per_sec: u32,
     /// Requests to one destination host allowed in a burst above the sustained rate.
     pub destination_burst: u32,
+    /// HTTP and RPC proxy requests in flight to one destination host at once; twice as many
+    /// to one address. More get a "busy" answer. 0 disables the limit.
+    pub destination_concurrency: usize,
     /// Sustained paid quote requests per minute for one payment credential (payment adapter
     /// and payment id). 0 disables the per-credential limit.
     pub credential_per_min: u32,
@@ -1014,6 +1031,7 @@ impl Default for ExitLimitsConfig {
         Self {
             destination_per_sec: DEFAULT_EXIT_DESTINATION_PER_SEC,
             destination_burst: DEFAULT_EXIT_DESTINATION_BURST,
+            destination_concurrency: DEFAULT_EXIT_DESTINATION_CONCURRENCY,
             credential_per_min: DEFAULT_EXIT_CREDENTIAL_PER_MIN,
             credential_burst: DEFAULT_EXIT_CREDENTIAL_BURST,
             max_tracked: DEFAULT_EXIT_LIMITS_MAX_TRACKED,
@@ -1602,6 +1620,10 @@ impl NoxConfig {
                 self.exit_workers.proxy_concurrency,
             ),
             (
+                "exit_workers.broadcast_concurrency",
+                self.exit_workers.broadcast_concurrency,
+            ),
+            (
                 "exit_workers.control_concurrency",
                 self.exit_workers.control_concurrency,
             ),
@@ -1617,6 +1639,10 @@ impl NoxConfig {
             if value == 0 {
                 errors.push(format!("{name} is 0 (exit lane would stall)"));
             }
+        }
+
+        if self.http.silence_timeout_secs == 0 {
+            errors.push("http.silence_timeout_secs is 0 (no request could be answered)".into());
         }
 
         if self.block_poll_interval_secs == 0 && !bench {
@@ -2309,6 +2335,7 @@ mod tests {
         let disabled = ExitLimitsConfig {
             destination_per_sec: 0,
             destination_burst: 0,
+            destination_concurrency: 0,
             credential_per_min: 0,
             credential_burst: 0,
             max_tracked: 0,

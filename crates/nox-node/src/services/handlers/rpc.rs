@@ -5,6 +5,7 @@ use crate::blockchain::executor::{
     build_http1_provider, build_pinned_http1_provider, legacy_call_object, public_rpc_error,
     ChainExecutor,
 };
+use crate::services::handlers::http::EXIT_BUSY;
 use crate::services::response_packer::{PackResult, ResponsePacker};
 use crate::services::security;
 use crate::telemetry::metrics::MetricsService;
@@ -53,6 +54,8 @@ pub struct RpcHandler {
     allow_private_ips: bool,
     /// Per-destination rate limit on user-supplied RPC URLs.
     destination_limiter: Option<Arc<crate::services::exit_limits::KeyedRateLimiter>>,
+    /// Requests in flight per destination, shared with the HTTP proxy.
+    destination_slots: Option<Arc<crate::services::exit_limits::DestinationSlots>>,
     /// Timeout and reply size limit for client-named RPC URLs.
     client_url_limits: ChainRpcLimits,
 }
@@ -126,6 +129,7 @@ impl RpcHandler {
             metrics,
             allow_private_ips: false,
             destination_limiter: None,
+            destination_slots: None,
             client_url_limits: chain_rpc.client_url_limits(),
         })
     }
@@ -154,6 +158,7 @@ impl RpcHandler {
             metrics,
             allow_private_ips: false,
             destination_limiter: None,
+            destination_slots: None,
             client_url_limits: chain_rpc.client_url_limits(),
         })
     }
@@ -202,6 +207,7 @@ impl RpcHandler {
             metrics,
             allow_private_ips: true,
             destination_limiter: None,
+            destination_slots: None,
             client_url_limits: chain_rpc.client_url_limits(),
         })
     }
@@ -215,6 +221,57 @@ impl RpcHandler {
     ) -> Self {
         self.destination_limiter = limiter;
         self
+    }
+
+    /// Limits requests in flight to user-supplied RPC URLs per destination with `slots`
+    /// (shared with the HTTP proxy).
+    #[must_use]
+    pub fn with_destination_slots(
+        mut self,
+        slots: Option<Arc<crate::services::exit_limits::DestinationSlots>>,
+    ) -> Self {
+        self.destination_slots = slots;
+        self
+    }
+
+    /// Answers request `id` with "busy" without starting it.
+    pub fn refuse_busy(&self, id: u64, surbs: Vec<Surb>) -> Result<(), ServiceError> {
+        let result = self.pack_error(id, EXIT_BUSY, surbs)?;
+        self.publish_all(id, &result);
+        Ok(())
+    }
+
+    fn pack_error(
+        &self,
+        id: u64,
+        message: &str,
+        surbs: Vec<Surb>,
+    ) -> Result<PackResult, ServiceError> {
+        let response = RpcResponse {
+            id,
+            result: Err(message.to_string()),
+        };
+        let response_bytes = bincode::serialize(&response)
+            .map_err(|e| ServiceError::ProcessingFailed(e.to_string()))?;
+        self.pack_and_return(id, &response_bytes, surbs)
+    }
+
+    fn publish_all(&self, id: u64, result: &PackResult) {
+        for packet in &result.packets {
+            if let Err(e) = self.publisher.publish(NoxEvent::SendPacket {
+                next_hop_peer_id: packet.first_hop.clone(),
+                packet_id: reply_wire_id(&packet.surb_id),
+                data: packet.packet_bytes.clone(),
+                reply_handle: packet.reply_handle(),
+                origin: PacketOrigin::Originated,
+            }) {
+                debug!(
+                    request_id = id,
+                    error = %e,
+                    "Failed to publish RPC response SendPacket -- reply lost"
+                );
+            }
+        }
     }
 
     /// Metric label for `method`: the method itself when it is on the
@@ -331,6 +388,24 @@ impl RpcHandler {
                     .map_err(|e| ServiceError::ProcessingFailed(e.to_string()))?;
                 return self.pack_and_return(request_id, &response_bytes, surbs);
             }
+
+            // Held until this request is done.
+            let _slot = match (&self.destination_slots, validated_url.host_str()) {
+                (Some(slots), Some(host)) => {
+                    let Some(slot) = slots.take(host, &[resolved_ip]) else {
+                        self.metrics
+                            .rpc_requests_total
+                            .get_or_create(&vec![
+                                ("method".into(), self.method_label(method)),
+                                ("result".into(), "busy".into()),
+                            ])
+                            .inc();
+                        return self.pack_error(request_id, EXIT_BUSY, surbs);
+                    };
+                    Some(slot)
+                }
+                _ => None,
+            };
 
             // Pinned to the validated address with redirects disabled, so neither
             // DNS rebinding nor an upstream redirect can reach another host.
@@ -913,22 +988,7 @@ impl ServiceHandler for RpcHandler {
                             )
                             .await?;
 
-                        // Dispatch all response packets to the network
-                        for packet in &pack_result.packets {
-                            if let Err(e) = self.publisher.publish(NoxEvent::SendPacket {
-                                next_hop_peer_id: packet.first_hop.clone(),
-                                packet_id: reply_wire_id(&packet.surb_id),
-                                data: packet.packet_bytes.clone(),
-                                reply_handle: packet.reply_handle(),
-                                origin: PacketOrigin::Originated,
-                            }) {
-                                debug!(
-                                    request_id = id,
-                                    error = %e,
-                                    "Failed to publish RPC response SendPacket -- reply lost"
-                                );
-                            }
-                        }
+                        self.publish_all(id, &pack_result);
 
                         // RPC handler does not yet support SURB replenishment --
                         // remaining data from the distress path is dropped.

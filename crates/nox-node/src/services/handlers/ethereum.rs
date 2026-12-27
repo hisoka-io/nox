@@ -4,6 +4,7 @@ use crate::blockchain::executor::{build_pinned_http1_provider, public_rpc_error,
 use crate::blockchain::tx_manager::{SubmitError, TransactionManager};
 use crate::infra::storage::QuoteStoreError;
 use crate::price::client::FixedPriceSource;
+use crate::services::handlers::http::EXIT_BUSY;
 use crate::services::profitability::{ProfitabilityCalculator, ProfitabilityError};
 use crate::services::quotes::{execution_quote_digest, u256_word, QuotePolicy};
 use crate::services::security;
@@ -152,6 +153,8 @@ pub struct EthereumHandler {
     credential_limiter: Option<Arc<crate::services::exit_limits::KeyedRateLimiter>>,
     /// Per-destination rate limit on client-named broadcast RPC URLs.
     destination_limiter: Option<Arc<crate::services::exit_limits::KeyedRateLimiter>>,
+    /// Broadcasts in flight per destination of a client-named URL.
+    destination_slots: Option<Arc<crate::services::exit_limits::DestinationSlots>>,
     /// Timeout and reply size limit for client-named broadcast URLs.
     client_url_limits: nox_core::chain_rpc::ChainRpcLimits,
 }
@@ -183,6 +186,7 @@ impl EthereumHandler {
             last_quote_prune_unix: AtomicU64::new(0),
             credential_limiter: None,
             destination_limiter: None,
+            destination_slots: None,
             client_url_limits: crate::config::ChainRpcConfig::default().client_url_limits(),
         }
     }
@@ -195,6 +199,16 @@ impl EthereumHandler {
         limiter: Option<Arc<crate::services::exit_limits::KeyedRateLimiter>>,
     ) -> Self {
         self.destination_limiter = limiter;
+        self
+    }
+
+    /// Limits broadcasts in flight to client-named RPC URLs per destination.
+    #[must_use]
+    pub fn with_destination_slots(
+        mut self,
+        slots: Option<Arc<crate::services::exit_limits::DestinationSlots>>,
+    ) -> Self {
+        self.destination_slots = slots;
         self
     }
 
@@ -1100,6 +1114,16 @@ impl EthereumHandler {
                 })?;
             }
 
+            // Held until this broadcast is done.
+            let _slot = match (&self.destination_slots, validated_url.host_str()) {
+                (Some(slots), Some(host)) => Some(
+                    slots
+                        .take(host, &[resolved_ip])
+                        .ok_or_else(|| ServiceError::ProcessingFailed(EXIT_BUSY.into()))?,
+                ),
+                _ => None,
+            };
+
             // Pinned to the validated address with redirects disabled, so neither
             // DNS rebinding nor an upstream redirect can reach another host.
             let user_provider =
@@ -1285,6 +1309,7 @@ impl EthereumHandler {
             last_quote_prune_unix: AtomicU64::new(0),
             credential_limiter: None,
             destination_limiter: None,
+            destination_slots: None,
             client_url_limits: crate::config::ChainRpcConfig::default().client_url_limits(),
         })
     }

@@ -494,6 +494,9 @@ impl NoxNode {
             });
         }
 
+        let destination_slots = crate::services::exit_limits::DestinationSlots::new(
+            config.exit_limits.destination_concurrency,
+        );
         if config.benchmark_mode_active() && config.node_role.is_exit_capable() {
             let has_rpc = !config.eth_rpc_url.is_empty();
             info!(
@@ -532,7 +535,8 @@ impl NoxNode {
                     metrics_service.clone(),
                 )
                 .with_stash_remaining(stash)
-                .with_destination_limiter(destination_limiter.clone()),
+                .with_destination_limiter(destination_limiter.clone())
+                .with_destination_slots(destination_slots.clone()),
             );
             crate::services::handlers::http::HttpHandler::spawn_upstream_warmer(&http_handler);
             let echo_handler = Arc::new(crate::services::handlers::echo::EchoHandler::new(
@@ -557,7 +561,8 @@ impl NoxNode {
                     metrics_service.clone(),
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create RPC handler: {e}"))?
-                .with_destination_limiter(destination_limiter);
+                .with_destination_limiter(destination_limiter)
+                .with_destination_slots(destination_slots);
 
                 ExitService::simulation_with_rpc(
                     bus_subscriber.clone(),
@@ -629,6 +634,10 @@ impl NoxNode {
                 &config.exit_limits,
                 &metrics_service,
             );
+            // Half of the broadcast places at most go to one destination.
+            let broadcast_slots = crate::services::exit_limits::DestinationSlots::new(
+                config.exit_workers.broadcast_concurrency.div_ceil(2),
+            );
             let mut eth_handler =
                 crate::services::handlers::ethereum::EthereumHandler::from_config(
                     executor.clone(),
@@ -652,7 +661,8 @@ impl NoxNode {
                         &metrics_service,
                     ),
                 )
-                .with_destination_limiter(destination_limiter.clone());
+                .with_destination_limiter(destination_limiter.clone())
+                .with_destination_slots(broadcast_slots);
 
             eth_handler.clear_tokens();
             for token in &config.tokens {
@@ -699,7 +709,8 @@ impl NoxNode {
                     metrics_service.clone(),
                 )
                 .with_stash_remaining(stash)
-                .with_destination_limiter(destination_limiter.clone()),
+                .with_destination_limiter(destination_limiter.clone())
+                .with_destination_slots(destination_slots.clone()),
             );
             crate::services::handlers::http::HttpHandler::spawn_upstream_warmer(&http_handler);
             let echo_handler = Arc::new(crate::services::handlers::echo::EchoHandler::new(
@@ -724,7 +735,8 @@ impl NoxNode {
                     metrics_service.clone(),
                 )
                 .map_err(|e| anyhow::anyhow!("RPC handler init failed: {e}"))?
-                .with_destination_limiter(destination_limiter.clone()),
+                .with_destination_limiter(destination_limiter.clone())
+                .with_destination_slots(destination_slots),
             );
 
             let exit_service = ExitService::with_all_handlers(

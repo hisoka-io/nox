@@ -446,7 +446,11 @@ async fn test_exit_service_multiple_echo_requests() {
 
 /// Accepts TCP connections and never answers, so a proxied HTTP request hangs.
 async fn hanging_http_server() -> (String, tokio::task::JoinHandle<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    hanging_http_server_at("127.0.0.1").await
+}
+
+async fn hanging_http_server_at(ip: &str) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind((ip, 0))
         .await
         .expect("bind hanging server");
     let address = listener.local_addr().expect("hanging server address");
@@ -462,6 +466,19 @@ async fn hanging_http_server() -> (String, tokio::task::JoinHandle<()>) {
 fn make_service_with_lanes(
     workers: nox_node::config::ExitWorkerConfig,
 ) -> (ExitService, Arc<TokioEventBus>, MetricsService) {
+    let http = HttpConfig {
+        allow_private_ips: true,
+        request_timeout_secs: 30,
+        ..HttpConfig::default()
+    };
+    make_service_with_http(workers, http, 0)
+}
+
+fn make_service_with_http(
+    workers: nox_node::config::ExitWorkerConfig,
+    http: HttpConfig,
+    per_destination: usize,
+) -> (ExitService, Arc<TokioEventBus>, MetricsService) {
     let bus = make_bus();
     let publisher: Arc<dyn IEventPublisher> = bus.clone();
     let subscriber: Arc<dyn IEventSubscriber> = bus.clone();
@@ -472,16 +489,17 @@ fn make_service_with_lanes(
     let traffic = Arc::new(TrafficHandler {
         metrics: metrics.clone(),
     });
-    let http = Arc::new(nox_node::services::handlers::http::HttpHandler::new(
-        HttpConfig {
-            allow_private_ips: true,
-            request_timeout_secs: 30,
-            ..HttpConfig::default()
-        },
-        packer.clone(),
-        publisher.clone(),
-        metrics.clone(),
-    ));
+    let http = Arc::new(
+        nox_node::services::handlers::http::HttpHandler::new(
+            http,
+            packer.clone(),
+            publisher.clone(),
+            metrics.clone(),
+        )
+        .with_destination_slots(nox_node::services::exit_limits::DestinationSlots::new(
+            per_destination,
+        )),
+    );
 
     let svc = ExitService::simulation(subscriber, traffic, http, echo, metrics.clone())
         .with_publisher(publisher)
@@ -491,6 +509,10 @@ fn make_service_with_lanes(
 }
 
 fn slow_http_request(url: &str) -> Vec<u8> {
+    http_request(url, make_surbs(2))
+}
+
+fn http_request(url: &str, surbs: Vec<Surb>) -> Vec<u8> {
     anon_request(
         &ServiceRequest::HttpRequest {
             method: "GET".to_string(),
@@ -498,8 +520,108 @@ fn slow_http_request(url: &str) -> Vec<u8> {
             headers: Vec::new(),
             body: Vec::new(),
         },
-        make_surbs(2),
+        surbs,
     )
+}
+
+fn deliver(bus: &TokioEventBus, payload: Vec<u8>) {
+    bus.publish(NoxEvent::PayloadDecrypted {
+        packet_id: "request".to_string(),
+        payload,
+        reply_handle: None,
+        delivery: None,
+    })
+    .expect("publish");
+}
+
+/// Waits until a packet sealed with one of `surbs` leaves the exit.
+async fn answered(
+    rx: &mut tokio::sync::broadcast::Receiver<NoxEvent>,
+    surbs: &[Surb],
+    within: Duration,
+) -> bool {
+    tokio::time::timeout(within, async {
+        loop {
+            if let Ok(NoxEvent::SendPacket {
+                reply_handle: Some(handle),
+                ..
+            }) = rx.recv().await
+            {
+                if surbs.iter().any(|surb| surb.id == handle) {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A silent host keeps its own share of the exit's places, and requests to it above that share
+/// are answered at once. Other hosts still get through.
+#[tokio::test]
+async fn a_silent_host_leaves_places_for_other_hosts() {
+    let (silent, server) = hanging_http_server_at("127.0.0.2").await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.3", 0))
+        .await
+        .expect("bind");
+    let upstream = format!("http://{}/", listener.local_addr().expect("address"));
+    let router = axum::Router::new().route("/", axum::routing::get(|| async { "here" }));
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await });
+    let (svc, bus, _metrics) = make_service_with_http(
+        Default::default(),
+        HttpConfig {
+            allow_private_ips: true,
+            request_timeout_secs: 30,
+            ..HttpConfig::default()
+        },
+        nox_node::config::DEFAULT_EXIT_DESTINATION_CONCURRENCY,
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let svc = svc.with_cancel_token(cancel.clone());
+    tokio::spawn(async move { svc.run().await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    for _ in 0..32 {
+        deliver(&bus, slow_http_request(&silent));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for url in [&silent, &upstream] {
+        let mut rx = bus.subscribe();
+        let surbs = make_surbs(2);
+        deliver(&bus, http_request(url, surbs.clone()));
+        assert!(answered(&mut rx, &surbs, Duration::from_secs(2)).await);
+    }
+    cancel.cancel();
+    server.abort();
+    upstream_task.abort();
+}
+
+/// An upstream that accepts a request and stays silent is given up after
+/// `http.silence_timeout_secs`, and the client hears about it.
+#[tokio::test]
+async fn a_silent_upstream_is_given_up_early() {
+    let (silent, server) = hanging_http_server().await;
+    let (svc, bus, _metrics) = make_service_with_http(
+        Default::default(),
+        HttpConfig {
+            allow_private_ips: true,
+            request_timeout_secs: 30,
+            silence_timeout_secs: 1,
+            ..HttpConfig::default()
+        },
+        0,
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let svc = svc.with_cancel_token(cancel.clone());
+    let mut rx = bus.subscribe();
+    tokio::spawn(async move { svc.run().await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let surbs = make_surbs(2);
+    deliver(&bus, http_request(&silent, surbs.clone()));
+    assert!(answered(&mut rx, &surbs, Duration::from_secs(4)).await);
+    cancel.cancel();
+    server.abort();
 }
 
 /// A proxied HTTP request that never answers must not hold up other exit payloads.
@@ -557,10 +679,10 @@ async fn test_exit_service_slow_http_does_not_block_echo() {
     server.abort();
 }
 
-/// When a lane's workers and queue are full, further payloads are dropped and counted
-/// instead of stalling the bus loop.
+/// When a lane's workers and queue are full, further requests are counted and answered with
+/// "busy" instead of stalling the bus loop.
 #[tokio::test]
-async fn test_exit_service_full_lane_drops_and_counts() {
+async fn test_exit_service_full_lane_answers_busy_and_counts() {
     let (url, server) = hanging_http_server().await;
     let (svc, bus, metrics) = make_service_with_lanes(nox_node::config::ExitWorkerConfig {
         proxy_concurrency: 1,
@@ -573,16 +695,14 @@ async fn test_exit_service_full_lane_drops_and_counts() {
     tokio::spawn(async move { svc.run().await });
     tokio::time::sleep(Duration::from_millis(10)).await;
 
-    for index in 0..3 {
-        bus.publish(NoxEvent::PayloadDecrypted {
-            packet_id: format!("pkt-slow-{index}"),
-            payload: slow_http_request(&url),
-            reply_handle: None,
-            delivery: None,
-        })
-        .expect("publish http");
+    for _ in 0..2 {
+        deliver(&bus, slow_http_request(&url));
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let mut rx = bus.subscribe();
+    let surbs = make_surbs(2);
+    deliver(&bus, http_request(&url, surbs.clone()));
+    assert!(answered(&mut rx, &surbs, Duration::from_secs(2)).await);
 
     let dropped = metrics
         .exit_payloads_dropped_total
@@ -591,7 +711,7 @@ async fn test_exit_service_full_lane_drops_and_counts() {
             ("reason".to_string(), "queue_full".to_string()),
         ])
         .get();
-    assert_eq!(dropped, 1, "one request in flight, one queued, one dropped");
+    assert_eq!(dropped, 1, "one request in flight, one queued, one refused");
     assert_eq!(
         metrics
             .exit_lane_inflight

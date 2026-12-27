@@ -1,6 +1,8 @@
 //! SSRF protection for exit node outbound requests (HTTP and RPC handlers).
 
+use std::future::Future;
 use std::net::IpAddr;
+use std::time::Duration;
 use thiserror::Error;
 use url::Url;
 
@@ -153,12 +155,28 @@ fn reserved_ipv6_range(segments: [u16; 8]) -> Option<&'static str> {
     }
 }
 
+/// Longest wait for a DNS answer.
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The result of a DNS lookup, or an error when none comes within `limit`.
+async fn answer_within<T>(
+    limit: Duration,
+    lookup: impl Future<Output = std::io::Result<T>>,
+) -> Result<T, SsrfError> {
+    match tokio::time::timeout(limit, lookup).await {
+        Ok(result) => result.map_err(|e| SsrfError::DnsResolutionFailed(e.to_string())),
+        Err(_) => Err(SsrfError::DnsResolutionFailed("No answer in time".into())),
+    }
+}
+
 /// Every address `hostname` resolves to, deduplicated and sorted. The caller
 /// validates each one and connects only to those (DNS pinning).
 pub async fn resolve_hostname_all(hostname: &str, port: u16) -> Result<Vec<IpAddr>, SsrfError> {
-    let addrs = tokio::net::lookup_host(format!("{hostname}:{port}"))
-        .await
-        .map_err(|e| SsrfError::DnsResolutionFailed(e.to_string()))?;
+    let addrs = answer_within(
+        DNS_TIMEOUT,
+        tokio::net::lookup_host(format!("{hostname}:{port}")),
+    )
+    .await?;
     let mut ips: Vec<IpAddr> = addrs.map(|addr| addr.ip()).collect();
     ips.sort_unstable();
     ips.dedup();
@@ -171,9 +189,7 @@ pub async fn resolve_hostname_all(hostname: &str, port: u16) -> Result<Vec<IpAdd
 /// Single DNS resolution to prevent rebinding attacks.
 pub async fn resolve_hostname(hostname: &str, port: u16) -> Result<IpAddr, SsrfError> {
     let addr_str = format!("{hostname}:{port}");
-    let mut addrs = tokio::net::lookup_host(addr_str)
-        .await
-        .map_err(|e| SsrfError::DnsResolutionFailed(e.to_string()))?;
+    let mut addrs = answer_within(DNS_TIMEOUT, tokio::net::lookup_host(addr_str)).await?;
 
     addrs
         .next()
@@ -231,6 +247,14 @@ pub async fn validate_url_ssrf(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[tokio::test]
+    async fn a_dns_lookup_without_an_answer_ends() {
+        let silent = std::future::pending::<std::io::Result<()>>();
+        let lookup = answer_within(Duration::from_millis(20), silent);
+        let result = tokio::time::timeout(Duration::from_secs(5), lookup).await;
+        assert!(matches!(result, Ok(Err(SsrfError::DnsResolutionFailed(_)))));
+    }
 
     #[test]
     fn test_is_ip_allowed_blocks_loopback() {

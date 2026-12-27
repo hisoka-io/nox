@@ -2,8 +2,8 @@
 //! SSRF protection, DNS rebinding mitigation, optional domain whitelist.
 
 use crate::config::HttpConfig;
-use crate::services::exit_limits::{destination_key, KeyedRateLimiter};
-use crate::services::response_packer::{PackResult, ResponsePacker};
+use crate::services::exit_limits::{destination_key, DestinationSlots, KeyedRateLimiter};
+use crate::services::response_packer::{PackResult, PackedPacket, ResponsePacker};
 use crate::services::security;
 use crate::telemetry::metrics::MetricsService;
 use async_trait::async_trait;
@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::debug;
 use url::Url;
+
+/// Text of the answer to a request that found no free place at the exit.
+pub const EXIT_BUSY: &str = "Exit busy, try again";
 
 const USER_AGENT: &str = "Nox-Proxy/1.0";
 /// Idle connections kept per upstream host.
@@ -115,6 +118,8 @@ pub struct HttpHandler {
     client_cache: parking_lot::Mutex<HashMap<OriginKey, PinnedUpstream>>,
     /// Per-destination rate limit, shared with the tunnel handler.
     destination_limiter: Option<Arc<KeyedRateLimiter>>,
+    /// Requests in flight per destination, shared with the RPC handler.
+    destination_slots: Option<Arc<DestinationSlots>>,
 }
 
 impl HttpHandler {
@@ -132,7 +137,15 @@ impl HttpHandler {
             stash_remaining: None,
             client_cache: parking_lot::Mutex::new(HashMap::new()),
             destination_limiter: None,
+            destination_slots: None,
         }
+    }
+
+    /// Limits requests in flight per destination with `slots` (shared with the RPC handler).
+    #[must_use]
+    pub fn with_destination_slots(mut self, slots: Option<Arc<DestinationSlots>>) -> Self {
+        self.destination_slots = slots;
+        self
     }
 
     /// Limits requests per destination host with `limiter` (shared with tunnel opens).
@@ -245,6 +258,15 @@ impl HttpHandler {
             }
         }
 
+        // Held until this request is done.
+        let _slot = match &self.destination_slots {
+            None => None,
+            Some(slots) => match slots.take(host, &resolved_ips) {
+                Some(slot) => Some(slot),
+                None => return self.pack_busy(request_id, surbs),
+            },
+        };
+
         debug!(
             request_id = request_id,
             method = %method,
@@ -289,9 +311,11 @@ impl HttpHandler {
             req_builder = req_builder.body(body.clone());
         }
 
-        let response = match req_builder.send().await {
-            Ok(resp) => resp,
-            Err(e) => {
+        let silence = Duration::from_secs(self.config.silence_timeout_secs);
+        let response = match tokio::time::timeout(silence, req_builder.send()).await {
+            Ok(Ok(resp)) => resp,
+            Err(_) => return self.pack_silent(request_id, surbs),
+            Ok(Err(e)) => {
                 debug!(request_id = request_id, error = %e, "HTTP request failed");
                 self.metrics
                     .http_proxy_requests_total
@@ -341,7 +365,10 @@ impl HttpHandler {
         let mut stream = response;
 
         loop {
-            match stream.chunk().await {
+            let Ok(chunk) = tokio::time::timeout(silence, stream.chunk()).await else {
+                return self.pack_silent(request_id, surbs);
+            };
+            match chunk {
                 Ok(Some(chunk)) => {
                     let remaining = max_bytes.saturating_sub(body_bytes.len());
                     if remaining == 0 {
@@ -488,8 +515,13 @@ impl HttpHandler {
         };
 
         let mut surbs_exhausted = false;
+        let silence = Duration::from_secs(self.config.silence_timeout_secs);
         loop {
-            match response.chunk().await {
+            let Ok(chunk) = tokio::time::timeout(silence, response.chunk()).await else {
+                debug!(request_id, "Streaming body stopped");
+                break;
+            };
+            match chunk {
                 Ok(Some(chunk)) => {
                     let remaining = max_bytes.saturating_sub(body_read);
                     if remaining == 0 {
@@ -630,6 +662,50 @@ impl HttpHandler {
             .map_err(|e| HandlerError::PackerError(e.to_string()))
     }
 
+    /// The answer to a request that found no free place at this exit.
+    fn pack_busy(&self, request_id: u64, surbs: Vec<Surb>) -> Result<PackResult, HandlerError> {
+        self.metrics
+            .http_proxy_requests_total
+            .get_or_create(&vec![("result".into(), "busy".into())])
+            .inc();
+        self.pack_error_response(request_id, 503, EXIT_BUSY, surbs)
+    }
+
+    /// The answer when the upstream stays silent for too long.
+    fn pack_silent(&self, request_id: u64, surbs: Vec<Surb>) -> Result<PackResult, HandlerError> {
+        self.metrics
+            .http_proxy_requests_total
+            .get_or_create(&vec![("result".into(), "silent".into())])
+            .inc();
+        self.pack_error_response(request_id, 504, "The upstream stopped answering", surbs)
+    }
+
+    /// Answers a request with "busy" without starting it.
+    pub fn refuse_busy(&self, surbs: Vec<Surb>) -> Result<(), HandlerError> {
+        let request_id = rand::rngs::OsRng.next_u64();
+        let result = self.pack_busy(request_id, surbs)?;
+        for packet in &result.packets {
+            self.publish(request_id, packet);
+        }
+        Ok(())
+    }
+
+    fn publish(&self, request_id: u64, packet: &PackedPacket) {
+        if let Err(e) = self.publisher.publish(NoxEvent::SendPacket {
+            next_hop_peer_id: packet.first_hop.clone(),
+            packet_id: reply_wire_id(&packet.surb_id),
+            data: packet.packet_bytes.clone(),
+            reply_handle: packet.reply_handle(),
+            origin: PacketOrigin::Originated,
+        }) {
+            debug!(
+                request_id = request_id,
+                error = %e,
+                "Failed to publish HTTP response SendPacket -- reply lost"
+            );
+        }
+    }
+
     fn pack_error_response(
         &self,
         request_id: u64,
@@ -677,19 +753,7 @@ impl ServiceHandler for HttpHandler {
                             pack_result.packets.chunks(DISPATCH_BATCH).enumerate()
                         {
                             for packet in chunk {
-                                if let Err(e) = self.publisher.publish(NoxEvent::SendPacket {
-                                    next_hop_peer_id: packet.first_hop.clone(),
-                                    packet_id: reply_wire_id(&packet.surb_id),
-                                    data: packet.packet_bytes.clone(),
-                                    reply_handle: packet.reply_handle(),
-                                    origin: PacketOrigin::Originated,
-                                }) {
-                                    debug!(
-                                        request_id = request_id,
-                                        error = %e,
-                                        "Failed to publish HTTP response SendPacket -- reply lost"
-                                    );
-                                }
+                                self.publish(request_id, packet);
                             }
                             if batch_idx + 1 < total_batches {
                                 tokio::time::sleep(std::time::Duration::from_millis(
