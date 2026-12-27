@@ -48,6 +48,8 @@ struct TopologyApiState {
 }
 use tracing::{error, info, warn};
 
+/// Longest wait for the P2P service, which stops last.
+const NETWORK_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long shutdown waits for service tasks before aborting them.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -260,6 +262,7 @@ impl NoxNode {
         };
 
         info!("Initializing P2P Transport...");
+        let network_token = CancellationToken::new();
         let mut p2p_service = P2PService::new(
             &config,
             bus_publisher.clone(),
@@ -269,9 +272,11 @@ impl NoxNode {
             topology_manager.clone(),
         )
         .await?
-        .with_cancel_token(shutdown_token.clone());
+        .with_intake_token(shutdown_token.clone())
+        .with_cancel_token(network_token.clone());
 
-        join_set.spawn(async move {
+        // Not in the join set: it stops after every service that still sends packets.
+        let mut network_task = tokio::spawn(async move {
             p2p_service.run().await;
         });
 
@@ -880,6 +885,13 @@ impl NoxNode {
                     break;
                 }
             }
+        }
+
+        network_token.cancel();
+        match tokio::time::timeout(NETWORK_STOP_TIMEOUT, &mut network_task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => error!("P2P service ended abnormally: {e}"),
+            Err(_) => network_task.abort(),
         }
 
         if panicked > 0 {

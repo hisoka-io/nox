@@ -95,6 +95,12 @@ impl<I: Hash + Eq, M> OutboundWindow<I, M> {
         self.owners.contains_key(id)
     }
 
+    /// No request is open and none is held.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.peers.is_empty()
+    }
+
     /// Packets held across all peers.
     #[must_use]
     pub fn queued(&self) -> usize {

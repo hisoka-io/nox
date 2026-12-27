@@ -88,6 +88,9 @@ struct PersistedSession {
     registry_verified: bool,
 }
 
+/// Longest wait for packets on their way out when the service stops.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Why this node closed its links to a peer; the `reason` label on
 /// `nox_peers_disconnected_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +136,8 @@ pub struct P2PService {
     wire_ids: crate::config::WireIdMode,
     outbound: OutboundWindow<OutboundRequestId, SystemMessage>,
     cancel_token: Option<CancellationToken>,
+    /// Once cancelled, packets from peers are no longer accepted.
+    intake_token: CancellationToken,
     /// Reasons for disconnects this node started, read when the last
     /// connection to the peer closes.
     disconnect_reasons: std::collections::HashMap<PeerId, DisconnectReason>,
@@ -229,6 +234,7 @@ impl P2PService {
                 config.network.max_queued_packets_per_peer,
             ),
             cancel_token: None,
+            intake_token: CancellationToken::new(),
             disconnect_reasons: std::collections::HashMap::new(),
         };
 
@@ -253,6 +259,13 @@ impl P2PService {
     #[must_use]
     pub fn with_cancel_token(mut self, token: CancellationToken) -> Self {
         self.cancel_token = Some(token);
+        self
+    }
+
+    /// Stops accepting packets when `token` is cancelled, while packets still leave.
+    #[must_use]
+    pub fn with_intake_token(mut self, token: CancellationToken) -> Self {
+        self.intake_token = token;
         self
     }
 
@@ -342,9 +355,33 @@ impl P2PService {
                 }
                 () = cancel.cancelled() => {
                     info!("P2P Service shutting down (cancellation token).");
+                    self.flush(&mut bus_rx).await;
                     break;
                 }
             }
+        }
+    }
+
+    /// Sends the packets that were handed over before the stop, for at most [`FLUSH_TIMEOUT`].
+    async fn flush(&mut self, bus_rx: &mut tokio::sync::broadcast::Receiver<NoxEvent>) {
+        use tokio::sync::broadcast::error::TryRecvError;
+        loop {
+            match bus_rx.try_recv() {
+                Ok(event @ NoxEvent::SendPacket { .. }) => self.handle_bus_event(event).await,
+                Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        let sent = tokio::time::timeout(FLUSH_TIMEOUT, async {
+            while !self.outbound.is_idle() {
+                match self.swarm.next().await {
+                    Some(event) => self.handle_swarm_event(event).await,
+                    None => break,
+                }
+            }
+        });
+        if sent.await.is_err() {
+            warn!("Some packets were still on their way out at the stop");
         }
     }
 
@@ -587,6 +624,11 @@ impl P2PService {
                     SystemMessage::Packet(packet) => {
                         if !self.admission.allow_packet(&peer) {
                             debug!(peer = %peer, "Dropping packet from peer outside the registry");
+                            return;
+                        }
+                        if self.intake_token.is_cancelled() {
+                            // Without an answer the sender knows that this node did not take it.
+                            debug!(peer = %peer, "Node is stopping, dropping packet");
                             return;
                         }
                         let member = self.admission.is_member(&peer);
