@@ -120,9 +120,9 @@ other peer is in one of three reputation tiers: Unknown, Trusted, Penalized.
 | `replay_window` | `3600` | Replay filter rotation window (seconds) |
 | `bloom_capacity` | `100000` | Sets the size the replay filter starts with, enough for half this many packets per window. It grows by itself on a busier node, by about 4 to 10 bytes per packet |
 | `bloom_persist_interval_secs` | `60` | How often the replay filter is written to disk while it changes (also written on rotation and graceful shutdown; `0` = only those) |
-| `mix_delay_ms` | `500.0` | Average Poisson delay per hop (ms). The Hisoka testnet fleet runs `40.0`, the value in the run-nox templates; benchmarks and the paper also use evaluation settings such as 100 |
-| `cover_traffic_rate` | `0.05` | Loop cover packets/sec |
-| `drop_traffic_rate` | `0.05` | Drop cover packets/sec |
+| `mix_delay_ms` | `500.0` | Average Poisson delay per hop (ms), 1 to 10000; 0 needs `benchmark_mode`. The Hisoka testnet fleet runs `40.0`, the value in the run-nox templates; benchmarks and the paper also use evaluation settings such as 100 |
+| `cover_traffic_rate` | `0.05` | Loop cover packets/sec: 0, or up to 50 |
+| `drop_traffic_rate` | `0.05` | Drop cover packets/sec: 0, or up to 50 |
 | `cover_loop_timeout_secs` | `60` | A loop cover packet not back within this time counts as lost |
 | `wire_ids` | `"per_hop"` | Packet identifiers sent to the next hop: `"per_hop"` (fresh at every hop, replies keep only their `reply-0-{surb_id}` handle) or `"passthrough"` (unchanged across hops, benchmark harnesses only; requires `benchmark_mode = true`). Env: `NOX__RELAYER__WIRE_IDS` |
 | `surb_formats` | `"both"` | SURB reply formats handled: `"both"` (format 1 and format 2, advertises `surb_v2`) or `"v1"` (format 2 off; flags ignored, format 2 SURBs answered in format 1). Env: `NOX__RELAYER__SURB_FORMATS` |
@@ -183,6 +183,7 @@ least 1. The 15 s proxy timeouts of the exit's RPC and broadcast services still 
 | `ws_max_subscriptions` | `65536` | Reply IDs one WebSocket connection may subscribe to; further IDs are ignored. One message may have 512 KiB, about 15,000 IDs |
 | `push_max_connections` | `1024` | WebSocket and event stream connections open at once; more get 503 and claim over HTTP |
 | `push_max_connections_per_client` | `32` | The same, from one client address |
+| `max_steady_clients` | `64` | Clients in hidden mode served at once, at about 88 KB/s each, used or not. 0 turns it off; at most 10000 |
 
 ### `[exit_workers]` (exit node)
 
@@ -200,6 +201,7 @@ requests that are turned away, or that waited more than 10 s in the queue, get a
 | `control_concurrency` | `16` | Echo and cover traffic |
 | `tunnel_concurrency` | `64` | TLS tunnel requests (checked, then handed to the tunnel's own task) |
 | `queue_capacity` | `256` | Payloads waiting per lane |
+| `held_capacity` | `512` | Requests of hidden mode clients waiting for their start, 64 MB in all at most. 0 turns them away |
 
 ### `[exit_replenishment]` (exit node)
 

@@ -27,10 +27,13 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use nox_core::events::NoxEvent;
+use nox_core::protocol::steady::clamp_interval;
 use nox_core::traits::interfaces::IEventPublisher;
-use nox_crypto::sphinx::packet::PACKET_SIZE;
+use nox_crypto::sphinx::packet::{BODY_SIZE, PACKET_SIZE};
 use nox_crypto::sphinx::SphinxHeader;
 use serde::Deserialize;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::{Interval, MissedTickBehavior};
 use tracing::{debug, warn};
 
 use super::claim::{
@@ -252,6 +255,8 @@ struct WsRequest {
     surb_ids: Vec<WsSurbId>,
     #[serde(default)]
     encoding: Option<String>,
+    #[serde(default)]
+    steady_ms: Option<u64>,
 }
 
 /// A reply ID in a WebSocket message, `None` when malformed.
@@ -574,6 +579,9 @@ async fn health(State(state): State<Arc<IngressState>>) -> impl IntoResponse {
 ///   `{"type":"subscribe","surb_ids":["id1","id2"]}`  - add SURB IDs to watch set
 ///   `{"type":"unsubscribe","surb_ids":["id1"]}`      - remove consumed SURB IDs
 ///   A message with `"encoding":"base64"` switches later responses to base64.
+///   A message with `"steady_ms":500` starts a steady stream: one base64 response or a
+///   `{"type":"padding"}` message of the same length every 500 ms, and nothing in between. The node
+///   serves `ingress.max_steady_clients` of them; beyond that the message only subscribes.
 ///
 /// Server messages:
 ///   `{"type":"response","id":"echo-100-aabb","data":[1,2,3]}`  - SURB response
@@ -625,8 +633,56 @@ fn push_refused() -> axum::response::Response {
         .into_response()
 }
 
+/// Length of every message in a steady stream: a base64 packet body and the fields around it.
+const STEADY_MESSAGE_LEN: usize = BODY_SIZE.div_ceil(3) * 4 + 128;
+
+/// One client's steady stream, and its place among those the node serves.
+struct SteadyStream {
+    ticks: Interval,
+    _place: OwnedSemaphorePermit,
+}
+
+impl SteadyStream {
+    fn start(interval_ms: u64, state: &IngressState) -> Option<Self> {
+        let Ok(place) = state.claim.steady_places.clone().try_acquire_owned() else {
+            count_claim_event(state, "steady_refused", 1);
+            return None;
+        };
+        let mut ticks = tokio::time::interval(clamp_interval(Duration::from_millis(interval_ms)));
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        Some(Self {
+            ticks,
+            _place: place,
+        })
+    }
+}
+
+/// Waits for the next tick of a steady stream, or forever without one.
+async fn next_tick(steady: &mut Option<SteadyStream>) {
+    match steady {
+        Some(stream) => {
+            stream.ticks.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// One message of a steady stream. A reply and padding have the same length.
+fn steady_message(reply: Option<&ClaimedReply>) -> String {
+    let message = if let Some(reply) = reply {
+        let mut item = base64_item(reply);
+        item["type"] = "response".into();
+        item
+    } else {
+        serde_json::json!({"type": "padding"})
+    };
+    // JSON allows spaces at the end.
+    format!("{:<STEADY_MESSAGE_LEN$}", message.to_string())
+}
+
 async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
     let mut subscribed: HashSet<SurbId> = HashSet::new();
+    let mut steady: Option<SteadyStream> = None;
     let mut base64 = false;
     // Wakes the connection when a reply is stored under one of its IDs.
     let mut waiter = state.response_buffer.waiter(&[]);
@@ -646,6 +702,9 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                         let ids = msg.surb_ids.into_iter().filter_map(|id| id.0);
                         if let Some(encoding) = msg.encoding {
                             base64 = ClaimEncoding::from_field(&encoding) == ClaimEncoding::Base64;
+                        }
+                        if steady.is_none() {
+                            steady = msg.steady_ms.and_then(|ms| SteadyStream::start(ms, &state));
                         }
                         match msg.kind.as_str() {
                             "subscribe" => {
@@ -672,7 +731,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                     Some(Ok(_)) => continue,
                 }
             }
-            () = waiter.notified() => {}
+            () = waiter.notified(), if steady.is_none() => {}
             _ = ping.tick() => {
                 // Keeps the connection open through proxies.
                 if socket.send(Message::Ping(vec![])).await.is_err() {
@@ -682,6 +741,21 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
             }
             () = &mut end => break,
             () = state.claim.stop.cancelled() => break,
+            () = next_tick(&mut steady) => {
+                let ids: Vec<SurbId> = subscribed.iter().copied().collect();
+                let mut replies = state.response_buffer.claim_at_most(&ids, ClaimMode::Take, 1);
+                let reply = replies.pop();
+                if let Some(id) = reply.as_ref().and_then(|r| surb_id_from_packet_id(&r.id)) {
+                    subscribed.remove(&id);
+                }
+                let message = steady_message(reply.as_ref());
+                if socket.send(Message::Text(message)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        if steady.is_some() {
+            continue;
         }
 
         if subscribed.is_empty() {
@@ -953,6 +1027,61 @@ mod tests {
         assert_eq!(msg["type"], "response");
         assert_eq!(msg["id"], format!("reply-0-{}", hex::encode(delivery_id)));
         assert_eq!(msg["data"], serde_json::json!([5, 6]));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn steady_streams_beyond_the_limit_are_refused() {
+        let mut state = Arc::into_inner(test_state(false)).unwrap();
+        state.claim = state.claim.with_max_steady_clients(1);
+        let first = SteadyStream::start(500, &state);
+        assert!(first.is_some());
+        assert!(SteadyStream::start(500, &state).is_none());
+        drop(first);
+        assert!(SteadyStream::start(500, &state).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_steady_stream_looks_the_same_with_and_without_a_reply() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let delivery_id = [0x34u8; 16];
+        let state = state_with_routed_v2_reply(delivery_id, vec![5; BODY_SIZE]).await;
+        let app = IngressServer::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"))
+            .await
+            .unwrap();
+        let subscribe = |ids: Vec<String>| {
+            serde_json::json!({ "type": "subscribe", "surb_ids": ids, "steady_ms": 250 })
+                .to_string()
+        };
+        ws.send(WsMessage::Text(subscribe(vec![]))).await.unwrap();
+
+        let mut kinds = Vec::new();
+        let started = Instant::now();
+        while kinds.len() < 6 {
+            let message = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+            let Some(Ok(WsMessage::Text(text))) = message.expect("steady stream") else {
+                continue;
+            };
+            assert_eq!(text.len(), STEADY_MESSAGE_LEN);
+            let message: serde_json::Value = serde_json::from_str(&text).unwrap();
+            kinds.push(message["type"].as_str().unwrap().to_string());
+            if kinds.len() == 2 {
+                let ids = vec![hex::encode(delivery_id)];
+                ws.send(WsMessage::Text(subscribe(ids))).await.unwrap();
+            }
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(1_150),
+            "too fast"
+        );
+        assert_eq!(kinds.iter().filter(|kind| *kind == "response").count(), 1);
+        assert_eq!(kinds.iter().filter(|kind| *kind == "padding").count(), 5);
         server.abort();
     }
 

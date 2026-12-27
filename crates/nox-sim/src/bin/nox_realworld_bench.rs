@@ -6,7 +6,9 @@
 use alloy::primitives::Address;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use nox_client::{HttpPacketTransport, MixnetClient, MixnetClientConfig, TopologyNode};
+use nox_client::{
+    HttpPacketTransport, MixnetClient, MixnetClientConfig, TopologyNode, TrafficMode,
+};
 use nox_node::services::handlers::http::SerializableHttpResponse;
 use nox_sim::bench_common::{self, BenchResult};
 use nox_sim::process_mesh::{find_nox_binary, production_like, ProcessMesh};
@@ -418,6 +420,13 @@ fn create_mixnet_client(
             .and_then(|count| count.parse().ok())
             .unwrap_or(0),
         v2_replies: std::env::var("NOX_BENCH_SURB_V2").as_deref() == Ok("1"),
+        traffic: std::env::var("NOX_BENCH_HIDDEN_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map(Duration::from_millis)
+            .map_or(TrafficMode::Normal, |interval| TrafficMode::Hidden {
+                interval,
+            }),
     };
 
     let transport = Arc::new(HttpPacketTransport::with_client(

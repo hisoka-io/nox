@@ -594,6 +594,9 @@ pub struct IngressConfig {
     pub push_max_connections: usize,
     /// WebSocket and event stream connections open at once from one client address.
     pub push_max_connections_per_client: usize,
+    /// Clients in hidden mode served at once, each with one message per interval (about 88 KB/s
+    /// at the default interval), used or not. 0 turns the steady stream off.
+    pub max_steady_clients: usize,
 }
 
 /// Default for `ingress.claim_retain_grace_ms`.
@@ -617,6 +620,7 @@ impl Default for IngressConfig {
             push_max_connections: crate::ingress::claim::DEFAULT_PUSH_MAX_CONNECTIONS,
             push_max_connections_per_client:
                 crate::ingress::claim::DEFAULT_PUSH_MAX_CONNECTIONS_PER_CLIENT,
+            max_steady_clients: crate::ingress::claim::DEFAULT_MAX_STEADY_CLIENTS,
         }
     }
 }
@@ -671,6 +675,13 @@ impl IngressConfig {
                 errors.push(format!("ingress.{name} must be at least 1"));
             }
         }
+        let most = crate::ingress::claim::MAX_STEADY_CLIENTS;
+        if self.max_steady_clients > most {
+            errors.push(format!(
+                "ingress.max_steady_clients must be at most {most} (got: {})",
+                self.max_steady_clients
+            ));
+        }
         for origin in &self.cors_allowed_origins {
             let is_http_origin = (origin.starts_with("https://") || origin.starts_with("http://"))
                 && !origin.ends_with('/')
@@ -706,6 +717,9 @@ pub struct ExitWorkerConfig {
     pub tunnel_concurrency: usize,
     /// Payloads that may wait per lane; further payloads are dropped and counted.
     pub queue_capacity: usize,
+    /// Requests of hidden mode clients that may wait for their start; further ones are dropped
+    /// and counted. 0 turns them away.
+    pub held_capacity: usize,
 }
 
 impl Default for ExitWorkerConfig {
@@ -718,6 +732,7 @@ impl Default for ExitWorkerConfig {
             control_concurrency: 16,
             tunnel_concurrency: 64,
             queue_capacity: 256,
+            held_capacity: 512,
         }
     }
 }
@@ -1486,6 +1501,7 @@ impl NoxConfig {
             errors.push("p2p_port is 0".into());
         }
 
+        errors.extend(self.relayer.mixing_errors(bench));
         errors.extend(self.ingress.validation_errors());
         errors.extend(self.storage.validation_errors());
         errors.extend(self.exit_replenishment.validation_errors());
@@ -1501,7 +1517,6 @@ impl NoxConfig {
             errors.push("eth_rpc_url is empty".into());
         }
 
-        errors.extend(self.relayer.mixing_errors(bench));
         if self.oracle_url.is_empty() && self.node_role.is_exit_capable() && !bench {
             errors.push("oracle_url is empty (required for exit/full role)".into());
         }
@@ -1982,21 +1997,6 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_wire_ids_require_benchmark_mode() {
-        let mut config = NoxConfig::default();
-        assert_eq!(config.relayer.wire_ids, WireIdMode::PerHop);
-        config.relayer.wire_ids = WireIdMode::Passthrough;
-        config.benchmark_mode = false;
-        let errors = config.validate().unwrap_err();
-        assert!(errors.iter().any(|e| e.contains("wire_ids")));
-
-        config.benchmark_mode = true;
-        let errors = config.validate().err().unwrap_or_default();
-        assert_eq!(
-            errors.iter().any(|e| e.contains("wire_ids")),
-            !cfg!(feature = "dev-node"),
-            "passthrough needs benchmark_mode in a dev-node build: {errors:?}"
-    #[test]
     fn mixing_delay_and_cover_rates_have_safe_limits() {
         let errors = |delay: f64, loops: f64, drops: f64, bench: bool| {
             let relayer = RelayerConfig {
@@ -2030,6 +2030,21 @@ mod tests {
         assert!(refused.iter().any(|e| e.contains("relayer.mix_delay_ms")));
     }
 
+    #[test]
+    fn passthrough_wire_ids_require_benchmark_mode() {
+        let mut config = NoxConfig::default();
+        assert_eq!(config.relayer.wire_ids, WireIdMode::PerHop);
+        config.relayer.wire_ids = WireIdMode::Passthrough;
+        config.benchmark_mode = false;
+        let errors = config.validate().unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("wire_ids")));
+
+        config.benchmark_mode = true;
+        let errors = config.validate().err().unwrap_or_default();
+        assert_eq!(
+            errors.iter().any(|e| e.contains("wire_ids")),
+            !cfg!(feature = "dev-node"),
+            "passthrough needs benchmark_mode in a dev-node build: {errors:?}"
         );
     }
 

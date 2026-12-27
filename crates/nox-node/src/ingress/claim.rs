@@ -134,6 +134,11 @@ impl ClaimRequest {
     }
 }
 
+/// Default for `ingress.max_steady_clients`. At the default interval 64 clients take about
+/// 5.6 MB/s from the node.
+pub const DEFAULT_MAX_STEADY_CLIENTS: usize = 64;
+/// Upper bound for `ingress.max_steady_clients`.
+pub const MAX_STEADY_CLIENTS: usize = 10_000;
 /// Default for `ingress.ws_max_subscriptions`.
 pub const DEFAULT_WS_MAX_SUBSCRIPTIONS: usize = 65_536;
 
@@ -211,6 +216,8 @@ pub struct ClaimSettings {
     pub push_slots: Arc<PushSlots>,
     /// Ends every waiting claim and open push connection when the node stops.
     pub stop: CancellationToken,
+    /// One permit per steady stream (hidden mode clients).
+    pub steady_places: Arc<Semaphore>,
 }
 
 impl ClaimSettings {
@@ -225,6 +232,7 @@ impl ClaimSettings {
                 DEFAULT_PUSH_MAX_CONNECTIONS_PER_CLIENT,
             ),
             stop: CancellationToken::new(),
+            steady_places: Arc::new(Semaphore::new(DEFAULT_MAX_STEADY_CLIENTS)),
         }
     }
 
@@ -239,6 +247,13 @@ impl ClaimSettings {
     #[must_use]
     pub fn with_push_limits(mut self, total: usize, per_client: usize) -> Self {
         self.push_slots = PushSlots::new(total, per_client);
+        self
+    }
+
+    /// Sets how many steady streams run at once.
+    #[must_use]
+    pub fn with_max_steady_clients(mut self, max: usize) -> Self {
+        self.steady_places = Arc::new(Semaphore::new(max));
         self
     }
 

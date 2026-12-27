@@ -272,4 +272,12 @@ fn relayer_payload_bytes() {
         },
         "01060000004d0000000000000005000000",
     );
+    assert_relayer_payload(
+        &RelayerPayload::HeldRequest {
+            hold_ms: 499,
+            inner: vec![1, 2, 3],
+            reply_surbs: Vec::new(),
+        },
+        "0107000000f301000003000000000000000102030000000000000000",
+    );
 }

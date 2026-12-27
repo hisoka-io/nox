@@ -165,6 +165,12 @@ impl NoxNode {
         if config.relayer.surb_formats.v2_enabled() {
             metrics_service.add_capability("surb_v2");
         }
+        if config.ingress.max_steady_clients > 0 {
+            metrics_service.add_capability("steady_replies");
+        }
+        if config.node_role.is_exit_capable() && config.exit_workers.held_capacity > 0 {
+            metrics_service.add_capability("held_requests");
+        }
 
         let start_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -208,7 +214,8 @@ impl NoxNode {
                 .with_push_limits(
                     config.ingress.push_max_connections,
                     config.ingress.push_max_connections_per_client,
-                ),
+                )
+                .with_max_steady_clients(config.ingress.max_steady_clients),
             });
             let ingress_router = IngressServer::router_with_policy(ingress_state, &config.ingress)
                 .layer(middleware::from_fn(

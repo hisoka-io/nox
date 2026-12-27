@@ -124,6 +124,51 @@ async fn test_exit_service_echo_produces_send_packet() {
     cancel.cancel();
 }
 
+/// Sends an echo request that waits `hold_ms`, and returns how long the first reply took.
+async fn held_echo(hold_ms: u32) -> Option<Duration> {
+    let (svc, bus) = make_service();
+    let mut rx = bus.subscribe();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let svc = svc.with_cancel_token(cancel.clone());
+    tokio::spawn(async move { svc.run().await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    let payload = RelayerPayload::HeldRequest {
+        hold_ms,
+        inner: encode_payload(&ServiceRequest::Echo {
+            data: b"hello".to_vec(),
+        })
+        .expect("encode inner"),
+        reply_surbs: make_surbs(2),
+    };
+    let sent = std::time::Instant::now();
+    bus.publish(NoxEvent::PayloadDecrypted {
+        packet_id: "held".to_string(),
+        payload: encode_payload(&payload).expect("encode outer"),
+        reply_handle: None,
+        delivery: None,
+    })
+    .expect("publish");
+    let reply = tokio::time::timeout(Duration::from_secs(3), async {
+        while !matches!(rx.recv().await, Ok(NoxEvent::SendPacket { .. })) {}
+        sent.elapsed()
+    });
+    let reply = reply.await.ok();
+    cancel.cancel();
+    reply
+}
+
+#[tokio::test]
+async fn a_held_request_is_answered_after_its_wait() {
+    assert!(held_echo(400).await.expect("reply") >= Duration::from_millis(400));
+    assert!(held_echo(0).await.expect("reply") < Duration::from_millis(400));
+}
+
+#[tokio::test]
+async fn a_request_that_asks_for_too_long_a_wait_is_dropped() {
+    assert_eq!(held_echo(2_001).await, None);
+}
+
 /// Dummy payload routes to traffic handler -- no `SendPacket` emitted.
 #[tokio::test]
 async fn test_exit_service_dummy_payload_no_send_packet() {

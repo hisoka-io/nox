@@ -19,6 +19,7 @@ use nox_core::models::wire_id::{reply_wire_id, PacketOrigin};
 use nox_core::protocol::fragmentation::{
     Fragment, FragmentationError, Reassembler, ReassemblerConfig, MAX_MESSAGE_SIZE,
 };
+use nox_core::protocol::steady::MAX_INTERVAL;
 use nox_core::traits::service::ServiceHandler;
 use nox_core::traits::IEventSubscriber;
 use nox_core::IEventPublisher;
@@ -28,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_util::sync::CancellationToken;
+use tokio_util::time::DelayQueue;
 use tracing::{debug, info, warn};
 
 /// Max size for deserializing a single Sphinx packet payload (64 KB).
@@ -167,7 +169,8 @@ pub fn classify_payload(command: &RelayerPayload) -> ExitDispatch {
         }
         RelayerPayload::Fragment { .. }
         | RelayerPayload::ServiceResponse { .. }
-        | RelayerPayload::NeedMoreSurbs { .. } => ExitDispatch::Inline,
+        | RelayerPayload::NeedMoreSurbs { .. }
+        | RelayerPayload::HeldRequest { .. } => ExitDispatch::Inline,
         RelayerPayload::AnonymousRequest { inner, .. } => {
             let tag = match inner.as_slice() {
                 [version, a, b, c, d, ..]
@@ -199,6 +202,55 @@ struct LaneJob {
     queued_at: Instant,
     /// Only answer with "busy": the lane of this request was full.
     refuse: bool,
+}
+
+/// About the size of one SURB in memory.
+const SURB_BYTES: usize = 700;
+/// Most memory for requests that wait for their start.
+const MAX_HELD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Requests that wait for the start their client picked.
+#[derive(Default)]
+struct HeldRequests {
+    queue: DelayQueue<(usize, String, RelayerPayload)>,
+    bytes: usize,
+}
+
+impl HeldRequests {
+    /// Keeps the request for `hold_ms`. `Err` names the reason why it was dropped.
+    fn hold(
+        &mut self,
+        packet_id: String,
+        hold_ms: u32,
+        inner: Vec<u8>,
+        reply_surbs: Vec<Surb>,
+        capacity: usize,
+    ) -> Result<(), &'static str> {
+        let hold = Duration::from_millis(u64::from(hold_ms));
+        if hold > MAX_INTERVAL {
+            return Err("hold_too_long");
+        }
+        let size = inner.len() + reply_surbs.len() * SURB_BYTES;
+        if self.queue.len() >= capacity || self.bytes + size > MAX_HELD_BYTES {
+            return Err("held_full");
+        }
+        self.bytes += size;
+        let command = RelayerPayload::AnonymousRequest { inner, reply_surbs };
+        self.queue.insert((size, packet_id, command), hold);
+        Ok(())
+    }
+
+    /// The next request whose wait is over. Waits forever while none is held.
+    async fn next(&mut self) -> (String, RelayerPayload) {
+        match futures::StreamExt::next(&mut self.queue).await {
+            Some(expired) => {
+                let (size, packet_id, command) = expired.into_inner();
+                self.bytes -= size;
+                (packet_id, command)
+            }
+            None => std::future::pending().await,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -524,6 +576,7 @@ impl ExitService {
         let mut rx = self.bus_subscriber.subscribe();
         let mut prune_timer = tokio::time::interval(self.prune_interval);
         let (lanes, lane_tasks) = self.start_lanes();
+        let mut held = HeldRequests::default();
 
         loop {
             tokio::select! {
@@ -531,7 +584,9 @@ impl ExitService {
                     match event_result {
                         Ok(NoxEvent::PayloadDecrypted { packet_id, payload, .. }) => {
                             if let Some(command) = self.decode_command(&packet_id, &payload).await {
-                                self.route(&lanes, packet_id, command).await;
+                                if let Some(command) = self.hold(&mut held, &packet_id, command) {
+                                    self.route(&lanes, packet_id, command).await;
+                                }
                             }
                         }
                         Ok(_) => {
@@ -549,6 +604,10 @@ impl ExitService {
                             break;
                         }
                     }
+                }
+
+                (packet_id, command) = held.next() => {
+                    self.route(&lanes, packet_id, command).await;
                 }
 
                 _ = prune_timer.tick() => {
@@ -628,6 +687,36 @@ impl ExitService {
         })
         .await;
         debug!(lane = lane.as_str(), "Exit lane stopped");
+    }
+
+    /// Puts a `HeldRequest` aside until its start. Returns every other command.
+    fn hold(
+        &self,
+        held: &mut HeldRequests,
+        packet_id: &str,
+        command: RelayerPayload,
+    ) -> Option<RelayerPayload> {
+        let RelayerPayload::HeldRequest {
+            hold_ms,
+            inner,
+            reply_surbs,
+        } = command
+        else {
+            return Some(command);
+        };
+        let capacity = self.workers.held_capacity;
+        if let Err(reason) = held.hold(packet_id.to_string(), hold_ms, inner, reply_surbs, capacity)
+        {
+            self.metrics
+                .exit_payloads_dropped_total
+                .get_or_create(&vec![
+                    ("lane".to_string(), "held".to_string()),
+                    ("reason".to_string(), reason.to_string()),
+                ])
+                .inc();
+            debug!(reason, "Held request dropped");
+        }
+        None
     }
 
     async fn route(
@@ -911,6 +1000,9 @@ impl ExitService {
             }
             RelayerPayload::Fragment { .. } => {
                 warn!("dispatch_payload called with an unreassembled Fragment; dropping it");
+            }
+            RelayerPayload::HeldRequest { .. } => {
+                warn!("dispatch_payload called with a request that still has to wait; dropping it");
             }
             RelayerPayload::AnonymousRequest { inner, reply_surbs } => {
                 match decode_payload_limited::<ServiceRequest>(&inner, MAX_REASSEMBLED_PAYLOAD_SIZE)
@@ -1474,6 +1566,36 @@ mod tests {
             close: false,
             hold_ms: 1_000,
         }
+    }
+
+    #[tokio::test]
+    async fn held_requests_start_on_time_and_within_limits() {
+        let mut held = HeldRequests::default();
+        let request = |size: usize| vec![0u8; size];
+        for (id, hold_ms) in [("late", 60), ("soon", 20)] {
+            let kept = held.hold(id.into(), hold_ms, request(10), Vec::new(), 2);
+            assert_eq!(kept, Ok(()));
+        }
+        assert_eq!(
+            held.hold("third".into(), 1, request(10), Vec::new(), 2),
+            Err("held_full")
+        );
+        assert_eq!(
+            held.hold("large".into(), 1, request(MAX_HELD_BYTES), Vec::new(), 9),
+            Err("held_full")
+        );
+        let too_long = MAX_INTERVAL.as_millis() as u32 + 1;
+        assert_eq!(
+            held.hold("long".into(), too_long, request(10), Vec::new(), 9),
+            Err("hold_too_long")
+        );
+        assert_eq!(held.next().await.0, "soon");
+        let (id, command) = held.next().await;
+        assert_eq!(id, "late");
+        assert!(matches!(command, RelayerPayload::AnonymousRequest { .. }));
+        assert_eq!(held.bytes, 0);
+        let idle = tokio::time::timeout(Duration::from_millis(50), held.next()).await;
+        assert!(idle.is_err(), "nothing is left to start");
     }
 
     #[tokio::test]

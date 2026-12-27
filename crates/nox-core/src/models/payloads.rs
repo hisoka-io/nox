@@ -121,6 +121,13 @@ pub enum RelayerPayload {
         request_id: u64,
         fragments_remaining: u32,
     },
+    /// An `AnonymousRequest` that the exit handles `hold_ms` after it arrives, at most
+    /// [`crate::protocol::steady::MAX_INTERVAL`]. Exits announce it as `held_requests`.
+    HeldRequest {
+        hold_ms: u32,
+        inner: Vec<u8>,
+        reply_surbs: Vec<Surb>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

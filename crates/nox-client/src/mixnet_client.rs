@@ -1,5 +1,6 @@
 //! Client for routing blockchain operations through the Nox mixnet with full IP privacy.
 
+use crate::steady::{is_padded, SteadyQueue, CONFIRMATION_AGE};
 use crate::surb_budget::{
     AdaptiveSurbBudget, SurbBudget, DEFAULT_RPC_SURBS, USABLE_RESPONSE_PER_SURB,
 };
@@ -8,6 +9,7 @@ use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::rpc::types::{BlockNumberOrTag, Filter, FilterSet, Log};
 use base64::{prelude::BASE64_STANDARD, Engine};
 use nox_core::models::payloads::{decode_payload, encode_payload};
+use nox_core::protocol::steady::{clamp_interval, DEFAULT_INTERVAL};
 
 use futures_util::{SinkExt, StreamExt};
 use nox_core::traits::transport::PacketTransport;
@@ -19,14 +21,52 @@ use nox_crypto::sphinx::packet::MAX_PAYLOAD_SIZE;
 use nox_crypto::sphinx::surb::{Surb, SurbError, SurbRecovery};
 use nox_crypto::sphinx::{build_multi_hop_packet, PathHop, SphinxError};
 use parking_lot::RwLock;
+use rand::{rngs::OsRng, Rng};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{debug, info, warn};
+
+/// When a client's packets leave.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TrafficMode {
+    /// At once and without cover: fastest, and no traffic while the client is idle. Someone who
+    /// watches the client's connection sees when it is used.
+    #[default]
+    Normal,
+    /// One packet in each direction per interval, real or not, for as long as the client runs. The
+    /// connection looks the same whether or not the client is used, and exits start its requests at a
+    /// random moment within one interval. Needs a transport, a running response loop, an entry node
+    /// with the `steady_replies` capability and exits with `held_requests`. Requests fail with
+    /// [`MixnetClientError::NotHidden`] while the entry node does not answer steadily. The entry node
+    /// itself still sees which messages are replies.
+    Hidden {
+        /// Moved into the range in [`nox_core::protocol::steady`].
+        interval: Duration,
+    },
+}
+
+impl TrafficMode {
+    /// Hidden mode at the default interval.
+    #[must_use]
+    pub const fn hidden() -> Self {
+        Self::Hidden {
+            interval: DEFAULT_INTERVAL,
+        }
+    }
+
+    fn interval(self) -> Option<Duration> {
+        match self {
+            Self::Normal => None,
+            Self::Hidden { interval } => Some(clamp_interval(interval)),
+        }
+    }
+}
 
 /// Configuration for `MixnetClient`.
 #[derive(Debug, Clone)]
@@ -47,6 +87,8 @@ pub struct MixnetClientConfig {
     pub min_surbs: usize,
     /// Ask for format 2 replies, which carry no handle on the wire.
     pub v2_replies: bool,
+    /// When packets leave: at once, or in a steady stream.
+    pub traffic: TrafficMode,
 }
 
 impl Default for MixnetClientConfig {
@@ -61,6 +103,7 @@ impl Default for MixnetClientConfig {
             allow_short_paths: false,
             min_surbs: 0,
             v2_replies: false,
+            traffic: TrafficMode::Normal,
         }
     }
 }
@@ -104,6 +147,8 @@ pub enum MixnetClientError {
     Parse(String),
     #[error("SURB budget exceeds forward capacity: {0} fragments needed, max {1}")]
     BudgetExceeded(usize, u32),
+    #[error("Hidden mode is not in effect: {0}")]
+    NotHidden(&'static str),
     #[error("Transaction rejected by exit node: {0}")]
     TransactionFailed(String),
 }
@@ -262,6 +307,8 @@ pub struct MixnetClient {
     /// `request_id` -> path for `NeedMoreSurbs` replenishment.
     replenishment_paths: Arc<RwLock<HashMap<u64, Vec<PathHop>>>>,
     socket_times: SocketTimes,
+    /// In use in hidden mode.
+    steady: SteadyQueue,
 }
 
 impl MixnetClient {
@@ -287,6 +334,7 @@ impl MixnetClient {
             adaptive_budget: AdaptiveSurbBudget::new(),
             replenishment_paths: Arc::new(RwLock::new(HashMap::new())),
             socket_times: SocketTimes::default(),
+            steady: SteadyQueue::default(),
         }
     }
 
@@ -303,6 +351,75 @@ impl MixnetClient {
 
     /// Spawned as a background task to process incoming SURB responses.
     pub async fn run_response_loop(&self) {
+        tokio::select! {
+            () = self.receive_responses() => {}
+            () = self.send_steadily() => {}
+        }
+    }
+
+    /// Sends one packet per interval: the next one waiting, or one the exit discards.
+    async fn send_steadily(&self) {
+        let (Some(interval), Some(transport), Some(url)) = (
+            self.config.traffic.interval(),
+            &self.transport,
+            &self.entry_url,
+        ) else {
+            return std::future::pending().await;
+        };
+        let mut ticks = tokio::time::interval(interval);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // Built ahead, so that building it does not delay the packet after a tick.
+        let mut spare = None;
+        loop {
+            if spare.is_none() {
+                spare = self
+                    .dummy_packet()
+                    .inspect_err(|error| warn!(%error, "No cover packet"))
+                    .ok();
+            }
+            ticks.tick().await;
+            if let Some(packet) = self.steady.next_packet().or_else(|| spare.take()) {
+                let (transport, url) = (transport.clone(), url.clone());
+                tokio::spawn(async move {
+                    if let Err(error) = transport.send_packet(&url, &packet).await {
+                        warn!(%error, "Packet was not sent");
+                    }
+                });
+            }
+        }
+    }
+
+    /// Waits a moment for the entry node's steady stream. Without it, replies would show.
+    async fn wait_until_hidden(&self) -> Result<(), MixnetClientError> {
+        if self.transport.is_none() || self.entry_url.is_none() {
+            return Err(MixnetClientError::NotHidden("it needs a transport"));
+        }
+        let confirmed = async {
+            while !self.steady.is_confirmed() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(CONFIRMATION_AGE, confirmed)
+            .await
+            .map_err(|_| {
+                MixnetClientError::NotHidden("the entry node does not answer in a steady stream")
+            })
+    }
+
+    fn dummy_packet(&self) -> Result<Vec<u8>, MixnetClientError> {
+        let payload = encode_payload(&RelayerPayload::Dummy {
+            padding: vec![0; 32],
+        })
+        .map_err(MixnetClientError::Serialization)?;
+        let path = self.select_route()?;
+        Ok(build_multi_hop_packet(
+            &path,
+            &payload,
+            self.config.pow_difficulty,
+        )?)
+    }
+
+    async fn receive_responses(&self) {
         let Some(mut rx) = self.response_rx.write().take() else {
             warn!("Response loop already running or receiver taken");
             return;
@@ -382,14 +499,28 @@ impl MixnetClient {
 
         // Subscribe all active SURBs
         let ids: Vec<_> = self.surb_registry.read().keys().map(hex::encode).collect();
-        for ids in ids.chunks(IDS_PER_SUBSCRIBE) {
+        let steady = self.config.traffic.interval();
+        let now = if steady.is_some() {
+            self.steady.restart_announcements(ids);
+            Vec::new()
+        } else {
+            ids
+        };
+        for ids in now.chunks(IDS_PER_SUBSCRIBE) {
             let msg = subscribe_message(ids);
             let _ = ws_tx.send(WsMessage::Text(msg.to_string())).await;
         }
+        let interval = steady.unwrap_or(DEFAULT_INTERVAL);
+        let mut announcements = tokio::time::interval(interval);
+        announcements.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         let mut last_frame_at = Instant::now();
         loop {
             tokio::select! {
+                _ = announcements.tick(), if steady.is_some() => {
+                    let msg = self.steady.next_announcement(interval.as_millis());
+                    let _ = ws_tx.send(WsMessage::Text(msg)).await;
+                }
                 msg = rx.recv() => {
                     if let Some((packet_id, data)) = msg {
                         self.handle_response(&packet_id, &data).await;
@@ -401,6 +532,9 @@ impl MixnetClient {
                     last_frame_at = Instant::now();
                     match ws_msg {
                         Some(Ok(WsMessage::Text(text))) => {
+                            if steady.is_some() && is_padded(&text) {
+                                self.steady.confirm();
+                            }
                             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) {
                                 if msg.get("type").and_then(|v| v.as_str()) == Some("response") {
                                     if let (Some(id), Some(bytes)) = (
@@ -459,7 +593,9 @@ impl MixnetClient {
                         return None;
                     }
                 }
-                _ = http_poll_interval.tick(), if self.transport.is_some() => {
+                // In hidden mode polling would show when replies are expected.
+                _ = http_poll_interval.tick(),
+                    if self.transport.is_some() && self.config.traffic == TrafficMode::Normal => {
                     if let (Some(transport), Some(url)) = (&self.transport, &self.entry_url) {
                         let surb_ids: Vec<String> =
                             self.surb_registry.read().keys().map(hex::encode).collect();
@@ -717,6 +853,9 @@ impl MixnetClient {
 
     /// Check for stalled requests and trigger replenishment if fragments stopped arriving.
     fn check_stalled_requests(&self) {
+        if self.steady.has_packets() {
+            return; // what the exit needs may still wait for its turn
+        }
         let mut stalled = Vec::new();
         for (id, req) in self.pending_requests.write().iter_mut() {
             let Some(exit_request_id) = req.exit_request_id else {
@@ -803,6 +942,13 @@ impl MixnetClient {
             "Sending replenishment"
         );
 
+        if self.config.traffic != TrafficMode::Normal {
+            if let Err(error) = self.steady.push_packets(packets) {
+                warn!(request_id, %error, "Replenishment failed");
+                return 0;
+            }
+            return surbs;
+        }
         let publisher = self.entry_publisher.clone();
         let transport = self.transport.clone();
         let entry_url = self.entry_url.clone();
@@ -930,6 +1076,11 @@ impl MixnetClient {
     ) -> Result<Vec<u8>, MixnetClientError> {
         let t0 = Instant::now();
 
+        let hidden = self.config.traffic.interval();
+        if hidden.is_some() {
+            self.wait_until_hidden().await?;
+        }
+
         // Smart SURB fill: if request fits in 1 packet, pack remaining space with SURBs.
         // Use the larger of budget-calculated or packet-fill count.
         let budget_surbs = budget.surb_count_with_fec(fec_ratio);
@@ -938,7 +1089,12 @@ impl MixnetClient {
             _ => 0,
         };
         let fill_surbs = SurbBudget::fill_remaining_packet(inner_bytes);
-        let surb_count = budget_surbs.max(fill_surbs).max(self.config.min_surbs);
+        let surb_count = match hidden {
+            // The exit uses every SURB, and each reply takes one interval to arrive.
+            Some(_) => budget_surbs,
+            None => budget_surbs.max(fill_surbs),
+        }
+        .max(self.config.min_surbs);
 
         let path = self.select_route()?;
 
@@ -947,9 +1103,16 @@ impl MixnetClient {
         let t_surbs = t0.elapsed();
 
         let payload_with_surbs = match payload {
-            RelayerPayload::AnonymousRequest { inner, .. } => RelayerPayload::AnonymousRequest {
-                inner,
-                reply_surbs: surbs,
+            RelayerPayload::AnonymousRequest { inner, .. } => match hidden {
+                Some(interval) => RelayerPayload::HeldRequest {
+                    hold_ms: OsRng.gen_range(0..interval.as_millis() as u32),
+                    inner,
+                    reply_surbs: surbs,
+                },
+                None => RelayerPayload::AnonymousRequest {
+                    inner,
+                    reply_surbs: surbs,
+                },
             },
             other => other,
         };
@@ -995,7 +1158,9 @@ impl MixnetClient {
         if payload_bytes.len() < MAX_PAYLOAD_SIZE - 1 {
             let packet = build_multi_hop_packet(&path, &payload_bytes, self.config.pow_difficulty)?;
 
-            if let (Some(transport), Some(url)) = (&self.transport, &self.entry_url) {
+            if hidden.is_some() {
+                self.steady.push_packets(vec![packet])?;
+            } else if let (Some(transport), Some(url)) = (&self.transport, &self.entry_url) {
                 transport.send_packet(url, &packet).await.map_err(|e| {
                     MixnetClientError::PacketConstruction(format!("HTTP transport: {e}"))
                 })?;
@@ -1028,6 +1193,7 @@ impl MixnetClient {
 
             let num_fragments = fragments.len();
 
+            let mut waiting = Vec::new();
             for (i, frag) in fragments.into_iter().enumerate() {
                 let frag_payload = RelayerPayload::Fragment { frag };
                 let frag_bytes =
@@ -1036,7 +1202,9 @@ impl MixnetClient {
                 let packet =
                     build_multi_hop_packet(&path, &frag_bytes, self.config.pow_difficulty)?;
 
-                if let (Some(transport), Some(url)) = (&self.transport, &self.entry_url) {
+                if hidden.is_some() {
+                    waiting.push(packet);
+                } else if let (Some(transport), Some(url)) = (&self.transport, &self.entry_url) {
                     transport.send_packet(url, &packet).await.map_err(|e| {
                         MixnetClientError::PacketConstruction(format!("HTTP transport: {e}"))
                     })?;
@@ -1052,6 +1220,8 @@ impl MixnetClient {
                         .map_err(|_| MixnetClientError::ChannelClosed)?;
                 }
             }
+
+            self.steady.push_packets(waiting)?;
 
             self.packets_sent
                 .fetch_add(num_fragments as u64, Ordering::Relaxed);
@@ -1138,7 +1308,9 @@ impl MixnetClient {
         }
         drop(registry);
 
-        if let Some(tx) = self.ws_subscribe_tx.read().as_ref() {
+        if self.config.traffic != TrafficMode::Normal {
+            self.steady.announce(new_ids);
+        } else if let Some(tx) = self.ws_subscribe_tx.read().as_ref() {
             let _ = tx.try_send(new_ids);
         }
 
@@ -1583,7 +1755,9 @@ impl MixnetClient {
 mod tests {
     use super::*;
     use nox_core::models::payloads::decode_padded_relayer_payload_limited;
+    use nox_core::protocol::steady::MIN_INTERVAL;
     use nox_core::traits::interfaces::{EventBusError, InfrastructureError};
+    use nox_crypto::sphinx::packet::PACKET_SIZE;
     use nox_crypto::sphinx::{into_result, ProcessResult, SphinxHeader};
     use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -1942,6 +2116,113 @@ mod tests {
         path.client.handle_response(&id, &data).await;
         assert!(path.replenishment().await.is_empty());
         assert!(path.client.surb_registry.read().is_empty());
+    }
+
+    struct Recorder(mpsc::UnboundedSender<Vec<u8>>);
+
+    #[async_trait::async_trait]
+    impl PacketTransport for Recorder {
+        async fn send_packet(&self, _url: &str, packet: &[u8]) -> Result<(), InfrastructureError> {
+            let _ = self.0.send(packet.to_vec());
+            Ok(())
+        }
+
+        async fn recv_response(
+            &self,
+            _url: &str,
+            _request_id: &str,
+            _timeout: Duration,
+        ) -> Result<Vec<u8>, InfrastructureError> {
+            std::future::pending().await
+        }
+    }
+
+    /// A client in hidden mode, the keys on its only route, and the packets it sends.
+    fn hidden_client() -> (ReplyPath, mpsc::UnboundedReceiver<Vec<u8>>) {
+        let mut path = ReplyPath::new(true);
+        let nodes = path.keys.iter().zip([(0, 1), (1, 1), (2, 2)]);
+        let nodes = nodes.map(|(key, (layer, role))| {
+            let url = format!("http://node-{layer}");
+            make_topo_node(PublicKey::from(key).to_bytes(), &url, layer, role)
+        });
+        *path.client.topology.write() = nodes.collect();
+        let (sent_tx, sent) = mpsc::unbounded_channel();
+        path.client.transport = Some(Arc::new(Recorder(sent_tx)));
+        path.client.entry_url = Some("http://node-0".into());
+        path.client.config.entry_node_pubkey = Some(PublicKey::from(&path.keys[0]).to_bytes());
+        path.client.config.traffic = TrafficMode::Hidden {
+            interval: MIN_INTERVAL,
+        };
+        (path, sent)
+    }
+
+    #[tokio::test]
+    async fn a_hidden_client_sends_the_same_with_and_without_a_request() {
+        const TICKS: u32 = 12;
+        let (path, mut sent) = hidden_client();
+        path.client.steady.confirm();
+
+        // The transaction does not fit in one packet.
+        for transaction in [None, Some(Bytes::from(vec![1; 60_000]))] {
+            let in_use = transaction.is_some();
+            let request = async {
+                if let Some(data) = transaction {
+                    let _ = path.client.submit_transaction(Address::ZERO, data).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            let run = async { tokio::join!(path.client.send_steadily(), request) };
+            let stopped = tokio::time::timeout(MIN_INTERVAL * TICKS, run).await;
+            stopped.expect_err("sending does not stop");
+
+            let packets: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+            assert!(packets.iter().all(|packet| packet.len() == PACKET_SIZE));
+            let count = packets.len() as u32;
+            assert!((TICKS - 3..=TICKS + 1).contains(&count), "{count} packets");
+            let real = packets.into_iter().filter(|packet| {
+                let payload = deliver(packet.clone(), &path.keys);
+                let payload = decode_padded_relayer_payload_limited(&payload, 1 << 20);
+                !matches!(payload.expect("payload"), RelayerPayload::Dummy { .. })
+            });
+            assert_eq!(real.count() > 1, in_use);
+        }
+    }
+
+    #[tokio::test]
+    async fn hidden_requests_wait_up_to_one_interval_at_the_exit() {
+        let (path, _sent) = hidden_client();
+        path.client.steady.confirm();
+        let mut holds = Vec::new();
+        for _ in 0..60 {
+            let request = path.client.send_echo(vec![1]);
+            let _ = tokio::time::timeout(Duration::from_millis(5), request).await;
+            let packet = path.client.steady.next_packet().expect("a waiting packet");
+            let payload = deliver(packet, &path.keys);
+            let payload = decode_padded_relayer_payload_limited(&payload, 1 << 20);
+            let Ok(RelayerPayload::HeldRequest {
+                hold_ms,
+                reply_surbs,
+                ..
+            }) = payload
+            else {
+                panic!("expected a held request");
+            };
+            assert!(reply_surbs.len() <= 4, "{} replies", reply_surbs.len());
+            holds.push(hold_ms);
+        }
+        let interval = MIN_INTERVAL.as_millis() as u32;
+        assert!(holds.iter().all(|hold| *hold < interval));
+        // All in one half would be a chance of one in 2^59.
+        assert!(holds.iter().any(|hold| *hold < interval / 2));
+        assert!(holds.iter().any(|hold| *hold >= interval / 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hidden_client_sends_no_request_without_a_steady_entry_node() {
+        let (path, _sent) = hidden_client();
+        let result = path.client.send_echo(vec![1]).await;
+        assert!(matches!(result, Err(MixnetClientError::NotHidden(_))));
+        assert!(!path.client.steady.has_packets());
     }
 
     #[tokio::test]

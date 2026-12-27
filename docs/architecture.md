@@ -143,7 +143,31 @@ Loopix cover traffic via two Poisson streams:
 - **Loop**: Self-routed packets through all 3 layers. Health monitoring + traffic pattern cover.
 - **Drop**: Random-path packets, silently discarded at exit. Volume hiding.
 
-Node cover traffic protects the links between nodes. The Rust client crate ships a Poisson cover sender (`nox_client::CoverTrafficController`) that an application starts itself; client cover on by default is the next milestone for hiding when a client is active.
+Cover routes follow the client's rule: relays first, an exit last, and never the sending node itself. Both rates
+are packets a second, and each packet crosses three links, so a rate of 0.1 for each stream is about 71 MB an hour
+from every node.
+
+Node cover protects the links between nodes. What hides a client's own activity is the client's own traffic, so the
+client has two modes (`MixnetClientConfig::traffic`):
+
+| | `TrafficMode::Normal` (default) | `TrafficMode::Hidden` |
+|---|---|---|
+| Packets leave | at once | one per interval, real or not |
+| Someone watching the client's connection | sees when it is used | sees the same traffic, used or not |
+| Added wait per answer at 500 ms | none | about 0.75 s |
+| Traffic at 500 ms | only what is used | about 66 KB/s up and 88 KB/s down, 0.55 GB an hour |
+
+In hidden mode three parties work together:
+
+1. **Client:** sends the next waiting packet each interval, or one the exit discards.
+2. **Entry node:** answers on `/api/v1/ws` with one message per interval, a reply or padding of the same length. It
+   serves `ingress.max_steady_clients` such clients and lists `steady_replies` in `capabilities` in `/metrics/json`.
+3. **Exit:** starts a request (`HeldRequest`) after a random wait between zero and one interval, which the client
+   picks. Every moment is then equally likely for every client. Exits list `held_requests`.
+
+A client whose entry node does not answer steadily gets `NotHidden` for its requests. Reply data arrives at up to
+about 60 KB/s at 500 ms. The entry node itself sees which of its messages are replies, and connecting and
+disconnecting stay visible. The interval can be 250 ms to 2 s; a shorter one costs more and answers sooner.
 
 ---
 

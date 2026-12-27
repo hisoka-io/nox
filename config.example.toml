@@ -199,10 +199,10 @@ replay_window = 3600              # Replay tag TTL in seconds
 
 # Poisson mix delay (ms). Higher = more anonymity, more latency.
 # 500 is the node default; the Hisoka testnet fleet runs 40 (run-nox templates).
-# Set to 0.0 to disable mixing (instant forwarding).
+# 1 to 10000; 0.0 (instant forwarding) needs benchmark_mode.
 mix_delay_ms = 500.0
 
-# Cover traffic rates (packets/sec). 0.0 = disabled.
+# Cover traffic rates (packets/sec), up to 50 each. 0.0 = disabled. Each packet crosses three links.
 cover_traffic_rate = 0.05         # ~1 loop packet every 20s
 drop_traffic_rate = 0.05          # ~1 drop packet every 20s
 cover_loop_timeout_secs = 60      # loop cover not back in this time counts as lost
@@ -275,6 +275,8 @@ ws_max_subscriptions = 65536
 # WebSocket and event stream connections open at once, in all and per client.
 push_max_connections = 1024
 push_max_connections_per_client = 32
+# Clients in hidden mode served at once, about 88 KB/s each, used or not (0 = off)
+max_steady_clients = 64
 
 # Exit dispatch lanes: each payload type has its own queue and concurrency limit.
 # Payloads beyond queue_capacity are dropped and counted in
@@ -287,6 +289,8 @@ broadcast_concurrency = 8
 control_concurrency = 16
 tunnel_concurrency = 64
 queue_capacity = 256
+# Requests of hidden mode clients that may wait for their start (0 = turn them away)
+held_capacity = 512
 
 # Partial responses waiting for more SURBs at an exit. Filled by anonymous
 # clients, so every dimension is capped and entries expire.

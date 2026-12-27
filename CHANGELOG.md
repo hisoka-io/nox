@@ -16,10 +16,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
   `http.max_buffered_bytes`, `ingress.push_max_connections` and `push_max_connections_per_client`.
 - New P2P identity files get mode 0600. To match on an existing node, give the file to the user that the node runs as
   first (`10001:10001` in the container), then run `chmod 600` on it.
+- `relayer.mix_delay_ms` has to be between 1 and 10000 outside `benchmark_mode`, and each cover rate 0 or up to 50.
+- Hidden mode needs an entry node and exits on this release.
 
 ### Added
 
 - nox-client: `MixnetClientConfig::v2_replies` and `min_surbs`, both off by default.
+- Hidden mode for clients (`MixnetClientConfig::traffic`, off by default): one packet in each direction per interval,
+  used or not. Entry nodes serve it as a steady stream (`ingress.max_steady_clients`), and exits start its requests
+  at a random moment within one interval (`HeldRequest`, `exit_workers.held_capacity`).
 - nox-client: `CoverTrafficController::with_entry_node` sets the entry node that every cover route starts with.
 
 ### Changed
@@ -29,6 +34,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 - The exit adds parity to web replies that take several rounds of reply blocks. Spare blocks carry it, and the rest
   waits for a client that asks again.
 - The exit numbers web requests with 64 random bits.
+- Node cover routes follow the client's rule: relays first, an exit last, never the sending node.
 - Nodes send packets to each other as a byte string (`/nox/packet/2`), about half the bytes of `/nox/packet/1`.
 - A node stops as soon as its services have ended. It releases waiting clients and refuses new packets first, sends on
   those it has accepted, and closes its links last.

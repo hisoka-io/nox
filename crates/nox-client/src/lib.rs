@@ -5,13 +5,16 @@ pub mod cover_traffic;
 pub mod http_transport;
 pub mod mixnet_client;
 pub mod route;
+mod steady;
 pub mod surb_budget;
 pub mod topology_node;
 pub mod topology_sync;
 
 pub use cover_traffic::CoverTrafficController;
 pub use http_transport::HttpPacketTransport;
-pub use mixnet_client::{BroadcastOptions, MixnetClient, MixnetClientConfig, MixnetClientError};
+pub use mixnet_client::{
+    BroadcastOptions, MixnetClient, MixnetClientConfig, MixnetClientError, TrafficMode,
+};
 pub use surb_budget::{
     AdaptiveSurbBudget, SurbBudget, DEFAULT_MEDIUM_SURBS, DEFAULT_RPC_SURBS,
     ESTIMATED_SURB_SERIALIZED_SIZE, MAX_SURBS, USABLE_RESPONSE_PER_SURB,
