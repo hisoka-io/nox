@@ -358,6 +358,39 @@ fn default_bloom_persist_interval_secs() -> u64 {
     60
 }
 
+/// Mean mixing delays accepted outside benchmarks, in milliseconds.
+pub const MIX_DELAY_RANGE_MS: std::ops::RangeInclusive<f64> = 1.0..=10_000.0;
+/// Highest rate of one cover stream, in packets a second. Each packet crosses three links.
+pub const MAX_COVER_RATE: f64 = 50.0;
+
+impl RelayerConfig {
+    /// Errors in the mixing delay and the cover rates. Benchmarks may turn the delay off.
+    fn mixing_errors(&self, bench: bool) -> Vec<String> {
+        let mut errors = Vec::new();
+        let delay = self.mix_delay_ms;
+        let off_for_bench = bench && delay == 0.0;
+        if !off_for_bench && !MIX_DELAY_RANGE_MS.contains(&delay) {
+            errors.push(format!(
+                "relayer.mix_delay_ms must be between {} and {} (got: {delay}); 0 needs benchmark_mode",
+                MIX_DELAY_RANGE_MS.start(),
+                MIX_DELAY_RANGE_MS.end()
+            ));
+        }
+        for (name, rate) in [
+            ("cover_traffic_rate", self.cover_traffic_rate),
+            ("drop_traffic_rate", self.drop_traffic_rate),
+        ] {
+            // Below one packet a day the wait between two packets no longer makes sense.
+            if rate != 0.0 && !(1e-5..=MAX_COVER_RATE).contains(&rate) {
+                errors.push(format!(
+                    "relayer.{name} must be 0 or between 0.00001 and {MAX_COVER_RATE} (got: {rate})"
+                ));
+            }
+        }
+        errors
+    }
+}
+
 impl Default for RelayerConfig {
     fn default() -> Self {
         Self {
@@ -1468,6 +1501,7 @@ impl NoxConfig {
             errors.push("eth_rpc_url is empty".into());
         }
 
+        errors.extend(self.relayer.mixing_errors(bench));
         if self.oracle_url.is_empty() && self.node_role.is_exit_capable() && !bench {
             errors.push("oracle_url is empty (required for exit/full role)".into());
         }
@@ -1962,6 +1996,40 @@ mod tests {
             errors.iter().any(|e| e.contains("wire_ids")),
             !cfg!(feature = "dev-node"),
             "passthrough needs benchmark_mode in a dev-node build: {errors:?}"
+    #[test]
+    fn mixing_delay_and_cover_rates_have_safe_limits() {
+        let errors = |delay: f64, loops: f64, drops: f64, bench: bool| {
+            let relayer = RelayerConfig {
+                mix_delay_ms: delay,
+                cover_traffic_rate: loops,
+                drop_traffic_rate: drops,
+                ..RelayerConfig::default()
+            };
+            relayer.mixing_errors(bench).len()
+        };
+        for delay in [1.0, 25.0, 40.0, 500.0, 10_000.0] {
+            assert_eq!(errors(delay, 0.1, 0.1, false), 0, "{delay} ms");
+        }
+        for delay in [0.0, -1.0, 0.5, 10_001.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(errors(delay, 0.1, 0.1, false), 1, "{delay} ms");
+        }
+        assert_eq!(
+            errors(0.0, 0.0, 0.0, true),
+            0,
+            "benchmarks may turn mixing off"
+        );
+        assert_eq!(errors(f64::NAN, 0.0, 0.0, true), 1);
+        for rate in [-0.1, 1e-300, 50.1, f64::NAN, f64::INFINITY] {
+            assert_eq!(errors(25.0, rate, rate, false), 2, "{rate} a second");
+        }
+        assert_eq!(errors(25.0, 0.0, 50.0, false), 0);
+
+        let mut config = NoxConfig::default();
+        config.relayer.mix_delay_ms = 0.0;
+        let refused = config.validate().unwrap_err();
+        assert!(refused.iter().any(|e| e.contains("relayer.mix_delay_ms")));
+    }
+
         );
     }
 
