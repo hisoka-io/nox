@@ -534,7 +534,7 @@ impl NoxNode {
                     bus_publisher.clone(),
                     metrics_service.clone(),
                 )
-                .with_stash_remaining(stash)
+                .with_stash_remaining(stash.clone())
                 .with_destination_limiter(destination_limiter.clone())
                 .with_destination_slots(destination_slots.clone()),
             );
@@ -562,7 +562,8 @@ impl NoxNode {
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create RPC handler: {e}"))?
                 .with_destination_limiter(destination_limiter)
-                .with_destination_slots(destination_slots);
+                .with_destination_slots(destination_slots)
+                .with_stash_remaining(stash);
 
                 ExitService::simulation_with_rpc(
                     bus_subscriber.clone(),
@@ -708,7 +709,7 @@ impl NoxNode {
                     bus_publisher.clone(),
                     metrics_service.clone(),
                 )
-                .with_stash_remaining(stash)
+                .with_stash_remaining(stash.clone())
                 .with_destination_limiter(destination_limiter.clone())
                 .with_destination_slots(destination_slots.clone()),
             );
@@ -736,7 +737,8 @@ impl NoxNode {
                 )
                 .map_err(|e| anyhow::anyhow!("RPC handler init failed: {e}"))?
                 .with_destination_limiter(destination_limiter.clone())
-                .with_destination_slots(destination_slots),
+                .with_destination_slots(destination_slots)
+                .with_stash_remaining(stash),
             );
 
             let exit_service = ExitService::with_all_handlers(

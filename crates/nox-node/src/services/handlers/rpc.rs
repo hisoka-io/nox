@@ -5,7 +5,7 @@ use crate::blockchain::executor::{
     build_http1_provider, build_pinned_http1_provider, legacy_call_object, public_rpc_error,
     ChainExecutor,
 };
-use crate::services::handlers::http::EXIT_BUSY;
+use crate::services::handlers::http::{StashRemainingFn, EXIT_BUSY};
 use crate::services::response_packer::{PackResult, ResponsePacker};
 use crate::services::security;
 use crate::telemetry::metrics::MetricsService;
@@ -28,6 +28,7 @@ use governor::state::{InMemoryState, NotKeyed};
 use governor::{Quota, RateLimiter};
 use nox_core::chain_rpc::{ChainProvider, ChainRpcLimits};
 use nox_core::eth::{block_quantity, logs_filter, parse_address, parse_fixed_hex, TopicFilter};
+use rand::RngCore;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroU32;
@@ -56,6 +57,8 @@ pub struct RpcHandler {
     destination_limiter: Option<Arc<crate::services::exit_limits::KeyedRateLimiter>>,
     /// Requests in flight per destination, shared with the HTTP proxy.
     destination_slots: Option<Arc<crate::services::exit_limits::DestinationSlots>>,
+    /// Keeps what a reply could not carry yet until the client sends more reply blocks.
+    stash_remaining: Option<StashRemainingFn>,
     /// Timeout and reply size limit for client-named RPC URLs.
     client_url_limits: ChainRpcLimits,
 }
@@ -130,6 +133,7 @@ impl RpcHandler {
             allow_private_ips: false,
             destination_limiter: None,
             destination_slots: None,
+            stash_remaining: None,
             client_url_limits: chain_rpc.client_url_limits(),
         })
     }
@@ -159,6 +163,7 @@ impl RpcHandler {
             allow_private_ips: false,
             destination_limiter: None,
             destination_slots: None,
+            stash_remaining: None,
             client_url_limits: chain_rpc.client_url_limits(),
         })
     }
@@ -208,6 +213,7 @@ impl RpcHandler {
             allow_private_ips: true,
             destination_limiter: None,
             destination_slots: None,
+            stash_remaining: None,
             client_url_limits: chain_rpc.client_url_limits(),
         })
     }
@@ -231,6 +237,13 @@ impl RpcHandler {
         slots: Option<Arc<crate::services::exit_limits::DestinationSlots>>,
     ) -> Self {
         self.destination_slots = slots;
+        self
+    }
+
+    /// Replies that take several rounds of reply blocks wait in `stash` for the next round.
+    #[must_use]
+    pub fn with_stash_remaining(mut self, stash: StashRemainingFn) -> Self {
+        self.stash_remaining = Some(stash);
         self
     }
 
@@ -920,15 +933,40 @@ impl RpcHandler {
 
     // Helper methods
 
+    /// Packs a reply. One that needs more reply blocks than it got takes several rounds, under
+    /// a random number: whoever knows the number can add reply blocks to it.
     fn pack_and_return(
         &self,
         request_id: u64,
         response_bytes: &[u8],
         surbs: Vec<Surb>,
     ) -> Result<PackResult, ServiceError> {
-        self.response_packer
-            .pack_response(request_id, response_bytes, surbs)
-            .map_err(|e| ServiceError::ProcessingFailed(e.to_string()))
+        let pack = |number: u64, bytes: &[u8], surbs: Vec<Surb>| {
+            self.response_packer
+                .pack_response(number, bytes, surbs)
+                .map_err(|e| ServiceError::ProcessingFailed(e.to_string()))
+        };
+        if self.response_packer.surbs_needed(response_bytes.len()) <= surbs.len() {
+            return pack(request_id, response_bytes, surbs);
+        }
+        let Some(stash) = self.stash_remaining.as_ref().filter(|_| surbs.len() > 1) else {
+            let too_large = RpcResponse {
+                id: request_id,
+                result: Err(format!(
+                    "The reply has {} bytes and needs more reply blocks than the request brought",
+                    response_bytes.len()
+                )),
+            };
+            let bytes = bincode::serialize(&too_large)
+                .map_err(|e| ServiceError::ProcessingFailed(e.to_string()))?;
+            return pack(request_id, &bytes, surbs);
+        };
+        let number = rand::rngs::OsRng.next_u64();
+        let mut result = pack(number, response_bytes, surbs)?;
+        if let Some(remaining) = result.remaining.take() {
+            stash(number, remaining);
+        }
+        Ok(result)
     }
 }
 
@@ -989,16 +1027,6 @@ impl ServiceHandler for RpcHandler {
                             .await?;
 
                         self.publish_all(id, &pack_result);
-
-                        // RPC handler does not yet support SURB replenishment --
-                        // remaining data from the distress path is dropped.
-                        if pack_result.remaining.is_some() {
-                            debug!(
-                                request_id = id,
-                                method = method,
-                                "RPC response partially delivered (SURB exhaustion) -- remaining data dropped"
-                            );
-                        }
 
                         debug!(
                             request_id = id,
@@ -1568,6 +1596,73 @@ mod golden_tests {
             "proxy outputs differ:\n{}",
             serde_json::to_string_pretty(&actual).expect("encode")
         );
+    }
+
+    /// Serves `reply` as the result of every call.
+    async fn answering(reply: Value) -> String {
+        let body = json!({"jsonrpc": "2.0", "id": 0, "result": reply}).to_string();
+        let router = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        body,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{address}/")
+    }
+
+    /// A 100 KB reply to a request with two reply blocks waits for more of them, and one block
+    /// alone brings a clear error.
+    #[tokio::test]
+    async fn a_large_reply_waits_for_more_reply_blocks() {
+        let url = answering(json!(format!("0x{}", "ab".repeat(50_000)))).await;
+        let stashed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = stashed.clone();
+        let handler = RpcHandler::new_simulation(
+            Arc::new(ResponsePacker::new()),
+            nox_core::NoopPublisher::arc(),
+            &url,
+            &crate::config::ChainRpcConfig::default(),
+            MetricsService::new(),
+        )
+        .expect("handler")
+        .with_stash_remaining(Arc::new(move |number, state| {
+            seen.lock().expect("stash").push((number, state));
+        }));
+        let call = json!([{"to": "0xAD911Ca217C6dC779fCE6A6538bDda3071c38E7E"}]).to_string();
+        let ask = |surbs| handler.handle_rpc_request(7, "eth_call", call.as_bytes(), None, surbs);
+        let surbs = crate::services::response_packer::test_surbs;
+
+        let packed = ask(surbs(2)).await.expect("reply");
+        assert_eq!(
+            packed.packets.len(),
+            2,
+            "one part, and the call for more blocks"
+        );
+        {
+            let held = stashed.lock().expect("stash");
+            let [(number, state)] = held.as_slice() else {
+                panic!("one reply waits, got {}", held.len());
+            };
+            assert_ne!(*number, 7, "the client's number is guessable");
+            assert_eq!(state.data_fragments_left(), 3);
+        }
+
+        let packed = ask(surbs(1)).await.expect("error reply");
+        assert_eq!(packed.packets.len(), 1);
+        assert_eq!(stashed.lock().expect("stash").len(), 1);
     }
 
     /// A client-named RPC URL whose reply passes
