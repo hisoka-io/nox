@@ -291,7 +291,7 @@ queue_capacity = 256
 # Partial responses waiting for more SURBs at an exit. Filled by anonymous
 # clients, so every dimension is capped and entries expire.
 [exit_replenishment]
-max_pending_responses = 100
+max_pending_responses = 1000
 max_pending_bytes = 134217728
 max_surb_requests = 100
 max_surbs_per_request = 512

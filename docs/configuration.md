@@ -210,7 +210,7 @@ parity left first.
 
 | Field | Default | Description |
 |---|---|---|
-| `max_pending_responses` | `100` | Partial responses waiting for SURBs |
+| `max_pending_responses` | `1000` | Partial responses waiting for SURBs |
 | `max_pending_bytes` | `134217728` | Undelivered response bytes across them (128 MiB) |
 | `max_surb_requests` | `100` | Requests with early SURBs kept |
 | `max_surbs_per_request` | `512` | SURBs kept per request |

@@ -809,7 +809,7 @@ pub struct ReplenishmentConfig {
 impl Default for ReplenishmentConfig {
     fn default() -> Self {
         Self {
-            max_pending_responses: 100,
+            max_pending_responses: 1_000,
             max_pending_bytes: 128 * 1024 * 1024,
             max_surb_requests: 100,
             max_surbs_per_request: 512,

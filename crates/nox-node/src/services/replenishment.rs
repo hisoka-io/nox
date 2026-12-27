@@ -306,6 +306,15 @@ mod tests {
         assert!(pending.contains_key(&3));
     }
 
+    /// By default the bytes decide how many responses wait, not their number.
+    #[test]
+    fn many_small_responses_wait_side_by_side() {
+        let mut pending = PendingResponses::default();
+        for id in 0..1_000 {
+            assert_eq!(pending.insert(id, state(100_000)), 0, "{id}");
+        }
+    }
+
     #[test]
     fn leftover_parity_never_displaces_waiting_responses() {
         let only_parity = || {
