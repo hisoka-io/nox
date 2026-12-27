@@ -680,6 +680,12 @@ fn steady_message(reply: Option<&ClaimedReply>) -> String {
     format!("{:<STEADY_MESSAGE_LEN$}", message.to_string())
 }
 
+/// Sends one message. `false` when the connection is gone or the client does not read.
+async fn send(socket: &mut WebSocket, message: Message, state: &IngressState) -> bool {
+    let sent = tokio::time::timeout(state.claim.send_timeout, socket.send(message)).await;
+    matches!(sent, Ok(Ok(())))
+}
+
 async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
     let mut subscribed: HashSet<SurbId> = HashSet::new();
     let mut steady: Option<SteadyStream> = None;
@@ -734,7 +740,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
             () = waiter.notified(), if steady.is_none() => {}
             _ = ping.tick() => {
                 // Keeps the connection open through proxies.
-                if socket.send(Message::Ping(vec![])).await.is_err() {
+                if !send(&mut socket, Message::Ping(vec![]), &state).await {
                     break;
                 }
                 continue;
@@ -749,7 +755,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                     subscribed.remove(&id);
                 }
                 let message = steady_message(reply.as_ref());
-                if socket.send(Message::Text(message)).await.is_err() {
+                if !send(&mut socket, Message::Text(message), &state).await {
                     return;
                 }
             }
@@ -789,13 +795,13 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                 })
             };
 
-            if socket.send(Message::Text(msg.to_string())).await.is_err() {
+            if !send(&mut socket, Message::Text(msg.to_string()), &state).await {
                 return;
             }
         }
     }
 
-    let _ = socket.close().await;
+    let _ = tokio::time::timeout(state.claim.send_timeout, socket.close()).await;
 }
 
 /// `GET /api/v1/responses/stream?surb_ids=id1,id2,...` - SSE stream for SURB responses.
@@ -1039,6 +1045,47 @@ mod tests {
         assert!(SteadyStream::start(500, &state).is_none());
         drop(first);
         assert!(SteadyStream::start(500, &state).is_some());
+    }
+
+    /// A client that stops reading cannot keep its place: a send that does not finish ends the
+    /// connection.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_loses_its_place() {
+        use futures::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let mut state = Arc::into_inner(test_state(false)).unwrap();
+        state.claim = state
+            .claim
+            .with_max_steady_clients(1)
+            .with_send_timeout(Duration::from_millis(300));
+        let state = Arc::new(state);
+        let addr = serve(state.clone()).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"))
+            .await
+            .unwrap();
+        let steady = serde_json::json!({ "type": "subscribe", "steady_ms": 250 }).to_string();
+        ws.send(WsMessage::Text(steady)).await.unwrap();
+        let places = state.claim.steady_places.clone();
+        let taken = async {
+            while places.available_permits() == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), taken)
+            .await
+            .expect("a place is taken");
+
+        // Fills the socket buffers of both sides, so the next steady message cannot leave.
+        let surb = [0x55u8; 16];
+        let ids = serde_json::json!({ "type": "subscribe", "surb_ids": [hex::encode(surb)] });
+        state
+            .response_buffer
+            .store_response(&format!("echo-1-{}", hex::encode(surb)), vec![1; 32 << 20]);
+        ws.send(WsMessage::Text(ids.to_string())).await.unwrap();
+        let free = tokio::time::timeout(Duration::from_secs(20), places.acquire()).await;
+        assert!(free.is_ok(), "the place is still taken");
+        drop(ws);
     }
 
     #[tokio::test]

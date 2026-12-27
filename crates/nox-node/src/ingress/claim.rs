@@ -203,6 +203,10 @@ impl Drop for PushSlot {
     }
 }
 
+/// Longest wait for one WebSocket message to leave. A client that reads so slowly loses the
+/// connection and claims over HTTP.
+pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Long-poll limits shared by every claim.
 #[derive(Debug, Clone)]
 pub struct ClaimSettings {
@@ -218,6 +222,8 @@ pub struct ClaimSettings {
     pub stop: CancellationToken,
     /// One permit per steady stream (hidden mode clients).
     pub steady_places: Arc<Semaphore>,
+    /// Longest wait for one WebSocket message to leave.
+    pub send_timeout: Duration,
 }
 
 impl ClaimSettings {
@@ -233,6 +239,7 @@ impl ClaimSettings {
             ),
             stop: CancellationToken::new(),
             steady_places: Arc::new(Semaphore::new(DEFAULT_MAX_STEADY_CLIENTS)),
+            send_timeout: WS_SEND_TIMEOUT,
         }
     }
 
@@ -247,6 +254,13 @@ impl ClaimSettings {
     #[must_use]
     pub fn with_push_limits(mut self, total: usize, per_client: usize) -> Self {
         self.push_slots = PushSlots::new(total, per_client);
+        self
+    }
+
+    /// Sets the longest wait for one WebSocket message to leave.
+    #[must_use]
+    pub fn with_send_timeout(mut self, timeout: Duration) -> Self {
+        self.send_timeout = timeout;
         self
     }
 

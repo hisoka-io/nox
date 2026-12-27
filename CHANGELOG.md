@@ -50,7 +50,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 - An entry node keeps up to 2000 format 2 replies. A neighbour at its share gives up its own oldest reply.
 - The reassembly buffer holds 1000 messages. When it is full, idle messages make room first, then the shortest.
 - Nodes accept packets of the exact size only, and messages of up to 72 KiB from each other.
-- WebSocket messages may have 512 KiB. A node holds 1024 WebSocket and event stream connections, 32 per client.
+- WebSocket messages may have 512 KiB. A node holds 1024 WebSocket and event stream connections, 32 per client. It closes a
+  WebSocket whose client takes longer than 30 s to read a message.
 - A paid transaction gets a higher bid after 10 s while its quote holds. Afterwards an empty transfer takes its nonce,
   and new quotes pause while the oldest transaction waits.
 - A syntax error in the config file is reported with the file name and the place.
