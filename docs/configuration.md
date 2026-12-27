@@ -131,8 +131,8 @@ other peer is in one of three reputation tiers: Unknown, Trusted, Penalized.
 
 | Field | Default | Description |
 |---|---|---|
-| `max_pending_bytes` | `10485760` | Max reassembly buffer (10 MB) |
-| `max_concurrent_messages` | `50` | Simultaneous reassemblies |
+| `max_pending_bytes` | `314572800` | Max reassembly buffer (300 MiB). When it is full, idle messages make room first, then those with the fewest bytes |
+| `max_concurrent_messages` | `1000` | Simultaneous reassemblies |
 | `timeout_seconds` | `300` | Incomplete message timeout |
 
 ### `[http]` (exit node)

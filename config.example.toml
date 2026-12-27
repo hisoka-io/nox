@@ -211,8 +211,8 @@ cover_loop_timeout_secs = 60      # loop cover not back in this time counts as l
 
 # Fragment reassembly limits
 [relayer.fragmentation]
-max_pending_bytes = 10485760      # 10 MB total buffer
-max_concurrent_messages = 50
+max_pending_bytes = 314572800     # 300 MiB total buffer
+max_concurrent_messages = 1000
 timeout_seconds = 300
 prune_interval_seconds = 60
 

@@ -15,7 +15,10 @@ pub const MAX_MESSAGE_SIZE: usize = 200 * 32 * 1024;
 /// Default max pending bytes in reassembly buffer (300 MB).
 pub const DEFAULT_MAX_BUFFER_BYTES: usize = 300 * 1024 * 1024;
 
-pub const DEFAULT_MAX_CONCURRENT_MESSAGES: usize = 50;
+pub const DEFAULT_MAX_CONCURRENT_MESSAGES: usize = 1_000;
+
+/// A message without a new fragment for this long makes room first when the buffer is full.
+const IDLE_BEFORE_EVICTION: Duration = Duration::from_secs(3);
 pub const DEFAULT_STALE_TIMEOUT_SECS: u64 = 120;
 /// Single fragment: 32KB + overhead.
 pub const MAX_FRAGMENT_DESERIALIZE_SIZE: u64 = 33 * 1024;
@@ -411,13 +414,14 @@ impl Default for ReassemblerConfig {
     }
 }
 
-/// Reassembles fragments into complete messages with bounded memory, LRU eviction,
+/// Reassembles fragments into complete messages with bounded memory, eviction,
 /// stale pruning, and duplicate integrity checks.
 #[derive(Debug)]
 pub struct Reassembler {
     buffers: HashMap<u64, ReassemblyBuffer>,
     config: ReassemblerConfig,
     total_buffered_bytes: usize,
+    evicted: u64,
 }
 
 impl Reassembler {
@@ -427,6 +431,7 @@ impl Reassembler {
             buffers: HashMap::new(),
             config,
             total_buffered_bytes: 0,
+            evicted: 0,
         }
     }
 
@@ -440,7 +445,7 @@ impl Reassembler {
         let message_id = fragment.message_id;
         let fragment_size = fragment.size();
 
-        // Duplicate handling runs before ensure_capacity() so a duplicate never evicts a session.
+        // Duplicate handling runs before make_room() so a duplicate never evicts a session.
         // An exact duplicate (retransmit, FEC) is a no-op. A different fragment for a buffered
         // sequence means someone else is writing to this message ID: the whole buffer is
         // discarded so planted fragments can never be completed into a message.
@@ -459,7 +464,7 @@ impl Reassembler {
             }
         }
 
-        self.ensure_capacity(fragment_size)?;
+        self.make_room(message_id, fragment_size);
 
         let buffer = self
             .buffers
@@ -488,14 +493,35 @@ impl Reassembler {
         }
     }
 
-    fn ensure_capacity(&mut self, needed_bytes: usize) -> Result<(), FragmentationError> {
-        while (self.total_buffered_bytes + needed_bytes > self.config.max_buffer_bytes
-            || self.buffers.len() >= self.config.max_concurrent_messages)
-            && !self.buffers.is_empty()
+    /// Evicts other messages until `needed_bytes` more for `message_id` fit. The number of
+    /// messages counts only when this one is new.
+    fn make_room(&mut self, message_id: u64, needed_bytes: usize) {
+        let is_new = !self.buffers.contains_key(&message_id);
+        while self.total_buffered_bytes + needed_bytes > self.config.max_buffer_bytes
+            || (is_new && self.buffers.len() >= self.config.max_concurrent_messages)
         {
-            self.evict_oldest();
+            let Some(victim) = self.eviction_candidate(message_id) else {
+                break;
+            };
+            tracing::debug!(message_id = victim, "Evicted a reassembly buffer");
+            self.discard(victim);
+            self.evicted += 1;
         }
-        Ok(())
+    }
+
+    /// The message that makes room for `except`: the longest idle one, or, when all are active,
+    /// the one with the fewest bytes, so the messages closest to their end still complete.
+    fn eviction_candidate(&self, except: u64) -> Option<u64> {
+        let now = Instant::now();
+        self.buffers
+            .iter()
+            .filter(|(id, _)| **id != except)
+            .min_by_key(|(_, buffer)| {
+                let idle = now.duration_since(buffer.last_activity) >= IDLE_BEFORE_EVICTION;
+                let bytes = if idle { 0 } else { buffer.buffered_bytes };
+                (!idle, bytes, buffer.last_activity)
+            })
+            .map(|(id, _)| *id)
     }
 
     /// Removes the buffer for `message_id` and releases its bytes.
@@ -504,22 +530,6 @@ impl Reassembler {
             self.total_buffered_bytes = self
                 .total_buffered_bytes
                 .saturating_sub(buffer.buffered_bytes);
-        }
-    }
-
-    fn evict_oldest(&mut self) {
-        if let Some((&oldest_id, _)) = self.buffers.iter().min_by_key(|(_, buf)| buf.last_activity)
-        {
-            if let Some(buffer) = self.buffers.remove(&oldest_id) {
-                self.total_buffered_bytes = self
-                    .total_buffered_bytes
-                    .saturating_sub(buffer.buffered_bytes);
-                tracing::debug!(
-                    message_id = oldest_id,
-                    bytes = buffer.buffered_bytes,
-                    "Evicted stale reassembly buffer"
-                );
-            }
         }
     }
 
@@ -555,6 +565,12 @@ impl Reassembler {
     #[must_use]
     pub fn buffered_bytes(&self) -> usize {
         self.total_buffered_bytes
+    }
+
+    /// Messages dropped so far to make room for others.
+    #[must_use]
+    pub fn evicted(&self) -> u64 {
+        self.evicted
     }
 
     #[must_use]
@@ -784,6 +800,51 @@ mod tests {
         assert!(reassembler.has_message(3));
     }
 
+    /// A message that is nearly complete outlives any number of first fragments of others.
+    #[test]
+    fn a_nearly_complete_message_survives_many_new_ones() {
+        let mut reassembler = Reassembler::new(ReassemblerConfig {
+            max_concurrent_messages: 50,
+            ..ReassemblerConfig::default()
+        });
+        for sequence in 0..3 {
+            let part = Fragment::new(7, 4, sequence, vec![7; 100]).unwrap();
+            assert!(reassembler.add_fragment(part).unwrap().is_none());
+        }
+        for id in 1_000..1_200 {
+            let first = Fragment::new(id, 4, 0, vec![0; 100]).unwrap();
+            reassembler.add_fragment(first).unwrap();
+        }
+        assert_eq!(reassembler.pending_count(), 50);
+        assert_eq!(reassembler.evicted(), 151);
+        let last = Fragment::new(7, 4, 3, vec![7; 100]).unwrap();
+        assert_eq!(reassembler.add_fragment(last).unwrap(), Some(vec![7; 400]));
+    }
+
+    /// As many messages as the buffer has places all complete, and with too little memory for
+    /// all of them the ones in front still do.
+    #[test]
+    fn messages_in_flight_together_complete() {
+        for (max_buffer_bytes, at_least) in [(1 << 20, 50), (100_000, 5)] {
+            let mut reassembler = Reassembler::new(ReassemblerConfig {
+                max_buffer_bytes,
+                max_concurrent_messages: 50,
+                ..ReassemblerConfig::default()
+            });
+            let mut complete = 0;
+            for sequence in 0..32 {
+                for id in 0..50 {
+                    let part = Fragment::new(id, 32, sequence, vec![1; 300]).unwrap();
+                    complete += usize::from(reassembler.add_fragment(part).unwrap().is_some());
+                }
+            }
+            assert!(
+                complete >= at_least,
+                "{complete} with {max_buffer_bytes} bytes"
+            );
+        }
+    }
+
     #[test]
     fn test_reassembler_prune_stale() {
         let config = ReassemblerConfig {
@@ -865,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn test_duplicate_before_ensure_capacity() {
+    fn test_duplicate_before_make_room() {
         let config = ReassemblerConfig {
             max_buffer_bytes: 100_000,
             max_concurrent_messages: 2,

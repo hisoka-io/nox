@@ -151,7 +151,7 @@ Node cover traffic protects the links between nodes. The Rust client crate ships
 
 Dispatches decrypted payloads by type: Ethereum TX execution, HTTP proxy (SSRF-protected), anonymous RPC, echo, or fragmented message reassembly. Anonymous requests include SURBs for response delivery.
 
-Reassembly is bounded by `[relayer.fragmentation]`: 300 MiB of pending fragments, 50 concurrent messages and a 300 s timeout by default, with at most 9,500 fragments per message. FEC metadata is accepted on reply fragments only.
+Reassembly is bounded by `[relayer.fragmentation]`: 300 MiB of pending fragments, 1,000 concurrent messages and a 300 s timeout by default, with at most 9,500 fragments per message. FEC metadata is accepted on reply fragments only.
 
 Requests run in five lanes (paid, quote, proxy, control, tunnel), each with its own bounded queue and concurrency (`[exit_workers]`), so quotes and control messages keep moving while slow upstream calls run.
 

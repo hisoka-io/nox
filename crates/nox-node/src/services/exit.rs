@@ -801,7 +801,16 @@ impl ExitService {
 
         let reassembled_data = {
             let mut reassembler = self.reassembler.lock();
-            match reassembler.add_fragment(fragment) {
+            let evicted_before = reassembler.evicted();
+            let added = reassembler.add_fragment(fragment);
+            let evicted = reassembler.evicted() - evicted_before;
+            if evicted > 0 {
+                self.metrics
+                    .exit_reassembly_total
+                    .get_or_create(&vec![("result".to_string(), "evicted".to_string())])
+                    .inc_by(evicted);
+            }
+            match added {
                 Ok(Some(data)) => {
                     self.metrics
                         .exit_reassembly_total
