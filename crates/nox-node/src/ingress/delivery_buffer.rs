@@ -3,6 +3,7 @@
 //! Kept apart from the handle-keyed buffer so that these entries can never
 //! push handle-keyed replies out. It is bounded by entry count and by bytes,
 //! and no single previous-hop peer may hold more than a fixed share of either.
+//! A peer at its share makes room by giving up its own oldest replies.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::response_buffer::{SurbId, DEFAULT_CLAIM_GRACE};
 
 /// Default entry cap.
-pub const DEFAULT_DELIVERY_MAX_ENTRIES: usize = 1_000;
+pub const DEFAULT_DELIVERY_MAX_ENTRIES: usize = 2_000;
 /// Default byte cap (64 MiB).
 pub const DEFAULT_DELIVERY_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// Largest share of the entry cap and of the byte cap one source peer may hold.
@@ -47,12 +48,10 @@ impl DeliveryLimits {
 /// Result of [`DeliveryBuffer::store`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryStore {
-    /// Stored. `evicted` older entries were removed to make room.
+    /// Stored. `evicted` older entries were removed to make room, the source's own first.
     Stored { evicted: usize },
     /// A reply for this delivery ID is already held; the new one is dropped.
     Duplicate,
-    /// The source peer already holds its share; the new reply is dropped.
-    SourceQuota,
     /// The reply alone is larger than the source share of the byte cap.
     TooLarge,
     /// The client acked this ID before the reply arrived (it decoded the
@@ -109,20 +108,24 @@ impl DeliveryBuffer {
         self
     }
 
-    /// Oldest entry to evict: replies already handed out by a retaining claim
-    /// go first (oldest claim first), then the oldest unclaimed reply.
-    fn eviction_candidate(&self) -> Option<SurbId> {
+    /// Oldest entry to evict, of `source` only when one is given: replies already handed out by
+    /// a retaining claim go first (oldest claim first), then the oldest unclaimed reply.
+    fn eviction_candidate(&self, source: Option<&str>) -> Option<SurbId> {
         self.entries
             .iter()
-            .filter_map(|(id, entry)| entry.claimed_at.map(|at| (at, *id)))
-            .min_by_key(|(at, _)| *at)
-            .map(|(_, id)| id)
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.created_at)
-                    .map(|(id, _)| *id)
+            .filter(|(_, entry)| source.is_none_or(|source| entry.source == source))
+            .min_by_key(|(_, entry)| match entry.claimed_at {
+                Some(at) => (false, at),
+                None => (true, entry.created_at),
             })
+            .map(|(id, _)| *id)
+    }
+
+    /// Whether `source` would pass its share with one more reply of `size` bytes.
+    fn over_share(&self, source: &str, size: usize) -> bool {
+        let usage = self.per_source.get(source).copied().unwrap_or_default();
+        usage.entries + 1 > self.limits.source_max_entries()
+            || usage.bytes + size > self.limits.source_max_bytes()
     }
 
     fn remove(&mut self, id: &SurbId) -> Option<Entry> {
@@ -174,20 +177,17 @@ impl DeliveryBuffer {
             self.remove(&id);
         }
 
-        let usage = self.per_source.get(source).copied().unwrap_or_default();
-        let over_quota = usage.entries + 1 > self.limits.source_max_entries()
-            || usage.bytes + size > self.limits.source_max_bytes();
-        if over_quota {
+        let mut evicted = 0;
+        if self.over_share(source, size) {
             self.prune(ttl);
-            let usage = self.per_source.get(source).copied().unwrap_or_default();
-            if usage.entries + 1 > self.limits.source_max_entries()
-                || usage.bytes + size > self.limits.source_max_bytes()
-            {
-                return DeliveryStore::SourceQuota;
+            while self.over_share(source, size) {
+                let Some(oldest) = self.eviction_candidate(Some(source)) else {
+                    break;
+                };
+                self.remove(&oldest);
+                evicted += 1;
             }
         }
-
-        let mut evicted = 0;
         if self.entries.len() + 1 > self.limits.max_entries
             || self.bytes + size > self.limits.max_bytes
         {
@@ -195,7 +195,7 @@ impl DeliveryBuffer {
             while self.entries.len() + 1 > self.limits.max_entries
                 || self.bytes + size > self.limits.max_bytes
             {
-                let Some(oldest) = self.eviction_candidate() else {
+                let Some(oldest) = self.eviction_candidate(None) else {
                     break;
                 };
                 self.remove(&oldest);
@@ -313,70 +313,54 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_one_thousand_entries_and_64_mib() {
+    fn defaults_are_two_thousand_entries_and_64_mib() {
         let l = DeliveryLimits::default();
-        assert_eq!(l.max_entries, 1_000);
+        assert_eq!(l.max_entries, 2_000);
         assert_eq!(l.max_bytes, 64 * 1024 * 1024);
-        assert_eq!(l.source_max_entries(), 250);
+        assert_eq!(l.source_max_entries(), 500);
         assert_eq!(l.source_max_bytes(), 16 * 1024 * 1024);
     }
 
+    /// Every reply is stored; a source at its share gives up its own oldest one.
     #[test]
-    fn one_source_cannot_hold_more_than_its_share_of_entries() {
+    fn a_source_at_its_share_of_entries_gives_up_its_own_oldest_reply() {
         let mut buf = DeliveryBuffer::new(limits(8, 1 << 20));
+        buf.store(id(1), "b", vec![1], TTL);
+        for n in 2..=3 {
+            std::thread::sleep(Duration::from_millis(2));
+            buf.store(id(n), "a", vec![1], TTL);
+        }
         assert_eq!(
-            buf.store(id(1), "a", vec![1], TTL),
-            DeliveryStore::Stored { evicted: 0 }
-        );
-        assert_eq!(
-            buf.store(id(2), "a", vec![1], TTL),
-            DeliveryStore::Stored { evicted: 0 }
-        );
-        assert_eq!(
-            buf.store(id(3), "a", vec![1], TTL),
-            DeliveryStore::SourceQuota
-        );
-        assert_eq!(
-            buf.store(id(3), "b", vec![1], TTL),
-            DeliveryStore::Stored { evicted: 0 }
+            buf.store(id(4), "a", vec![4], TTL),
+            DeliveryStore::Stored { evicted: 1 }
         );
         assert_eq!(buf.len(), 3);
+        assert!(!buf.contains_live(&id(2), TTL), "the source's oldest");
+        assert!(buf.contains_live(&id(1), TTL), "another source's reply");
+        assert_eq!(buf.take(&id(4), TTL), Some((vec![4], false)));
+
+        // A reply its client has in hand already goes before one that still waits.
+        std::thread::sleep(Duration::from_millis(2));
+        buf.store(id(5), "a", vec![5], TTL);
+        assert!(buf.claim_retained(&id(5), TTL).is_some());
+        buf.store(id(6), "a", vec![6], TTL);
+        assert!(buf.contains_live(&id(3), TTL) && !buf.contains_live(&id(5), TTL));
     }
 
     #[test]
-    fn one_source_cannot_hold_more_than_its_share_of_bytes() {
+    fn a_source_at_its_share_of_bytes_gives_up_its_own_oldest_reply() {
         let mut buf = DeliveryBuffer::new(limits(100, 400));
-        assert_eq!(
-            buf.store(id(1), "a", vec![0; 60], TTL),
-            DeliveryStore::Stored { evicted: 0 }
-        );
+        buf.store(id(1), "a", vec![0; 60], TTL);
         assert_eq!(
             buf.store(id(2), "a", vec![0; 60], TTL),
-            DeliveryStore::SourceQuota
+            DeliveryStore::Stored { evicted: 1 }
         );
         assert_eq!(
             buf.store(id(3), "a", vec![0; 101], TTL),
             DeliveryStore::TooLarge
         );
         assert_eq!(buf.bytes(), 60);
-    }
-
-    #[test]
-    fn quota_frees_up_when_a_reply_is_claimed() {
-        let mut buf = DeliveryBuffer::new(limits(4, 1 << 20));
-        assert_eq!(
-            buf.store(id(1), "a", vec![1], TTL),
-            DeliveryStore::Stored { evicted: 0 }
-        );
-        assert_eq!(
-            buf.store(id(2), "a", vec![1], TTL),
-            DeliveryStore::SourceQuota
-        );
-        assert_eq!(buf.take(&id(1), TTL), Some((vec![1], false)));
-        assert_eq!(
-            buf.store(id(2), "a", vec![1], TTL),
-            DeliveryStore::Stored { evicted: 0 }
-        );
+        assert!(buf.contains_live(&id(2), TTL));
     }
 
     #[test]

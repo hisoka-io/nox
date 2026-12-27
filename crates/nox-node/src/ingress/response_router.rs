@@ -95,7 +95,6 @@ impl ResponseRouter {
         {
             DeliveryStore::Stored { evicted } => self.count("delivery", None, evicted),
             DeliveryStore::Duplicate => self.count("delivery", Some("duplicate"), 0),
-            DeliveryStore::SourceQuota => self.count("delivery", Some("source_quota"), 0),
             DeliveryStore::TooLarge => self.count("delivery", Some("too_large"), 0),
             DeliveryStore::Acked => self.count("delivery", Some("acked"), 0),
         }
