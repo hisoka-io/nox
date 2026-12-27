@@ -9,7 +9,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 - Upgrade one node at a time; configuration files from rc.16 load as they are. The Sphinx wire, fragment, FEC and
   SURB formats stay as in rc.16. A node with `/nox/packet/2` and one without link over `/nox/packet/1`.
-- The replay filter has a new size, so the first start logs a size mismatch for `bloom.bin` and begins a new one.
+- The replay filter keeps the `bloom.bin` of rc.16, and rc.16 reads the file this version writes until the filter has
+  grown.
+- New settings have defaults, so a config file needs no change: `network.rate_limit.burst_member` and `rate_member`,
+  `exit_workers.broadcast_concurrency`, `exit_limits.destination_concurrency`, `http.silence_timeout_secs`,
+  `http.max_buffered_bytes`, `ingress.push_max_connections` and `push_max_connections_per_client`.
 - New P2P identity files get mode 0600. To match on an existing node, give the file to the user that the node runs as
   first (`10001:10001` in the container), then run `chmod 600` on it.
 
@@ -20,13 +24,29 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 
 ### Changed
 
-- The replay filter grows with traffic. `bloom_capacity` is the size it starts with, and its rate of false positives
+- The replay filter grows with traffic. `bloom_capacity` sets the size it starts with, and its rate of false positives
   is about one in a million.
 - The exit adds parity to web replies that take several rounds of reply blocks. Spare blocks carry it, and the rest
   waits for a client that asks again.
 - The exit numbers web requests with 64 random bits.
 - Nodes send packets to each other as a byte string (`/nox/packet/2`), about half the bytes of `/nox/packet/1`.
-- A node stops as soon as its services have ended.
+- A node stops as soon as its services have ended. It refuses new packets first, sends on those it has accepted, and
+  closes its links last.
+- Registered nodes have a packet limit of their own, 1000 in a burst and 1000 a second, and their links stay open.
+- An exit gives one destination at most 8 proxy requests at a time and one address 16. Broadcasts have a lane of their
+  own. An upstream may stay silent for 10 s and a DNS lookup may take 5 s. Requests without a free place get a busy
+  answer.
+- An exit holds at most 128 MiB of web replies at once, beyond the first 256 KiB of each.
+- RPC replies that need more reply blocks than the request brought arrive in several rounds.
+- JSON-RPC reads carry address lists, topic lists, block numbers and every plain call field to the exit's provider. A
+  field the exit does not support, and a log range with one end, gets an error.
+- A reply that fits into one round carries one parity packet per four data packets and one more.
+- An entry node keeps up to 2000 format 2 replies. A neighbour at its share gives up its own oldest reply.
+- The reassembly buffer holds 1000 messages. When it is full, idle messages make room first, then the shortest.
+- Nodes accept packets of the exact size only, and messages of up to 72 KiB from each other.
+- WebSocket messages may have 512 KiB. A node holds 1024 WebSocket and event stream connections, 32 per client.
+- A paid transaction gets a higher bid after 10 s while its quote holds. Afterwards an empty transfer takes its nonce,
+  and new quotes pause while the oldest transaction waits.
 - A syntax error in the config file is reported with the file name and the place.
 - nox-client answers an exit that asks for more reply blocks, and counts those already on their way before it sends
   more.
