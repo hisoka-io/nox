@@ -30,8 +30,8 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
   waits for a client that asks again.
 - The exit numbers web requests with 64 random bits.
 - Nodes send packets to each other as a byte string (`/nox/packet/2`), about half the bytes of `/nox/packet/1`.
-- A node stops as soon as its services have ended. It refuses new packets first, sends on those it has accepted, and
-  closes its links last.
+- A node stops as soon as its services have ended. It releases waiting clients and refuses new packets first, sends on
+  those it has accepted, and closes its links last.
 - Registered nodes have a packet limit of their own, 1000 in a burst and 1000 a second, and their links stay open.
 - An exit gives one destination at most 8 proxy requests at a time and one address 16. Broadcasts have a lane of their
   own. An upstream may stay silent for 10 s and a DNS lookup may take 5 s. Requests without a free place get a busy

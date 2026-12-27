@@ -15,6 +15,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 use super::response_buffer::ClaimedReply;
 
@@ -208,6 +209,8 @@ pub struct ClaimSettings {
     pub ws_max_subscriptions: usize,
     /// WebSocket and event stream connections open at once.
     pub push_slots: Arc<PushSlots>,
+    /// Ends every waiting claim and open push connection when the node stops.
+    pub stop: CancellationToken,
 }
 
 impl ClaimSettings {
@@ -221,7 +224,15 @@ impl ClaimSettings {
                 DEFAULT_PUSH_MAX_CONNECTIONS,
                 DEFAULT_PUSH_MAX_CONNECTIONS_PER_CLIENT,
             ),
+            stop: CancellationToken::new(),
         }
+    }
+
+    /// Ends waits and push connections when `token` is cancelled.
+    #[must_use]
+    pub fn with_stop(mut self, token: CancellationToken) -> Self {
+        self.stop = token;
+        self
     }
 
     /// Sets how many WebSocket and event stream connections may be open at once.

@@ -203,6 +203,7 @@ impl NoxNode {
                     Duration::from_millis(config.ingress.claim_wait_max_ms),
                     config.ingress.claim_wait_max_concurrent,
                 )
+                .with_stop(shutdown_token.clone())
                 .with_ws_max_subscriptions(config.ingress.ws_max_subscriptions)
                 .with_push_limits(
                     config.ingress.push_max_connections,

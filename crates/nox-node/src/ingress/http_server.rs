@@ -408,7 +408,10 @@ async fn claim_responses(
     let waiter = (!wait.is_zero()).then(|| state.response_buffer.waiter(&surb_ids));
     let replies = loop {
         let replies = state.response_buffer.claim_at_most(&surb_ids, mode, limit);
-        if !replies.is_empty() || tokio::time::Instant::now() >= deadline {
+        if !replies.is_empty()
+            || tokio::time::Instant::now() >= deadline
+            || state.claim.stop.is_cancelled()
+        {
             break replies;
         }
         let Some(waiter) = &waiter else {
@@ -417,6 +420,7 @@ async fn claim_responses(
         tokio::select! {
             () = waiter.notified() => {}
             () = tokio::time::sleep_until(deadline) => {}
+            () = state.claim.stop.cancelled() => {}
         }
     };
     drop(waiter);
@@ -531,7 +535,7 @@ async fn poll_response(
             return (StatusCode::OK, response);
         }
 
-        if start.elapsed() > timeout {
+        if start.elapsed() > timeout || state.claim.stop.is_cancelled() {
             debug!(request_id = %request_id, "HTTP ingress: response poll timed out");
             state
                 .metrics
@@ -677,6 +681,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                 continue;
             }
             () = &mut end => break,
+            () = state.claim.stop.cancelled() => break,
         }
 
         if subscribed.is_empty() {
@@ -742,13 +747,14 @@ async fn stream_responses(
 
     let stream = async_stream::stream! {
         let _slot = slot;
+        let stop = state.claim.stop.clone();
         let start = Instant::now();
         let timeout = Duration::from_mins(1);
         let poll_interval = Duration::from_millis(100);
         let waiter = buffer.waiter(&surb_ids);
         let mut remaining: Vec<SurbId> = surb_ids;
 
-        while !remaining.is_empty() && start.elapsed() < timeout {
+        while !remaining.is_empty() && start.elapsed() < timeout && !stop.is_cancelled() {
             let responses = buffer.claim_by_surb_ids(&remaining);
 
             for (id, data) in &responses {
@@ -1048,6 +1054,44 @@ mod tests {
             }
         });
         closed.await.expect("the node closes the connection");
+    }
+
+    /// Claims, polls and push connections end when the node stops, so none holds it up.
+    #[tokio::test]
+    async fn waiting_clients_are_released_when_the_node_stops() {
+        use futures::StreamExt;
+        let state = test_state(false);
+        let stop = state.claim.stop.clone();
+        let addr = serve(state).await;
+        let claim = serde_json::json!({
+            "surb_ids": [SURB_A], "retain": true, "wait_ms": 20_000
+        });
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}/api/v1");
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"))
+            .await
+            .unwrap();
+        let claim = client
+            .post(format!("{base}/responses/claim"))
+            .json(&claim)
+            .send();
+        let poll = client
+            .get(format!("{base}/responses/reply-0-{SURB_A}"))
+            .send();
+        let events = async {
+            let url = format!("{base}/responses/stream?surb_ids={SURB_A}");
+            client.get(url).send().await.unwrap().bytes().await
+        };
+        let socket = async { while let Some(Ok(_)) = ws.next().await {} };
+        let waiting = async { tokio::join!(claim, poll, events, socket) };
+        let stopping = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stop.cancel();
+        };
+        let all = async { tokio::join!(waiting, stopping) };
+        let _ = tokio::time::timeout(Duration::from_secs(5), all)
+            .await
+            .expect("every client is released");
     }
 
     #[tokio::test]
