@@ -69,10 +69,11 @@ impl SteadyQueue {
     }
 
     /// The next message to the entry node. It has the same length with and without IDs, and
-    /// asks for one reply or padding every `interval_ms`.
-    pub(crate) fn next_announcement(&self, interval_ms: u128) -> String {
+    /// asks for one reply or padding every `interval_ms`. IDs wait until `with_ids`.
+    pub(crate) fn next_announcement(&self, interval_ms: u128, with_ids: bool) -> String {
         let mut waiting = self.surb_ids.lock();
-        let count = waiting.len().min(IDS_PER_MESSAGE);
+        let most = if with_ids { IDS_PER_MESSAGE } else { 0 };
+        let count = waiting.len().min(most);
         let ids: Vec<_> = waiting.drain(..count).collect();
         let message = serde_json::json!({
             "type": "subscribe",
@@ -96,7 +97,7 @@ mod tests {
         queue.announce(ids.clone());
         let mut announced = Vec::new();
         for _ in 0..4 {
-            let message = queue.next_announcement(2_000);
+            let message = queue.next_announcement(2_000, true);
             assert_eq!(message.len(), ANNOUNCEMENT_LEN);
             let message: serde_json::Value = serde_json::from_str(&message).unwrap();
             assert_eq!(message["steady_ms"], 2_000);

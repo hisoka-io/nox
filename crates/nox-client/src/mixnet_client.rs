@@ -513,12 +513,15 @@ impl MixnetClient {
         let interval = steady.unwrap_or(DEFAULT_INTERVAL);
         let mut announcements = tokio::time::interval(interval);
         announcements.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        // The entry node learns reply IDs only on a connection that is steady: otherwise it would
+        // push the replies at once.
+        let mut is_steady = false;
 
         let mut last_frame_at = Instant::now();
         loop {
             tokio::select! {
                 _ = announcements.tick(), if steady.is_some() => {
-                    let msg = self.steady.next_announcement(interval.as_millis());
+                    let msg = self.steady.next_announcement(interval.as_millis(), is_steady);
                     let _ = ws_tx.send(WsMessage::Text(msg)).await;
                 }
                 msg = rx.recv() => {
@@ -534,6 +537,7 @@ impl MixnetClient {
                         Some(Ok(WsMessage::Text(text))) => {
                             if steady.is_some() && is_padded(&text) {
                                 self.steady.confirm();
+                                is_steady = true;
                             }
                             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) {
                                 if msg.get("type").and_then(|v| v.as_str()) == Some("response") {
@@ -2263,6 +2267,49 @@ mod tests {
             () = path.client.run_response_loop() => panic!("the response loop stopped"),
             result = tokio::time::timeout(Duration::from_secs(10), entry_node) => {
                 result.expect("the reply after reconnecting");
+            }
+        }
+    }
+
+    /// An entry node without a free place for a steady stream would push replies at once, so it
+    /// learns no reply ID on a connection before that connection carries a steady message.
+    #[tokio::test]
+    async fn a_hidden_client_names_no_reply_before_the_connection_is_steady() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut path, _sent) = hidden_client();
+        let (_tx, rx) = mpsc::channel(1);
+        *path.client.response_rx.write() = Some(rx);
+        path.client.entry_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        path.client.steady.confirm();
+        let (id, _) = path.reply(&RelayerPayload::Heartbeat {
+            id: 1,
+            timestamp: 1,
+        });
+        let id = id.trim_start_matches("reply-0-").to_string();
+
+        let entry_node = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            for _ in 0..3 {
+                let message = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                assert!(!message.contains(&id), "{message}");
+            }
+            let padding = format!("{:<100}", r#"{"type":"padding"}"#);
+            ws.send(WsMessage::Text(padding)).await.unwrap();
+            while !ws
+                .next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_text()
+                .unwrap()
+                .contains(&id)
+            {}
+        };
+        tokio::select! {
+            () = path.client.run_response_loop() => panic!("the response loop stopped"),
+            result = tokio::time::timeout(Duration::from_secs(10), entry_node) => {
+                result.expect("the ID on a steady connection");
             }
         }
     }

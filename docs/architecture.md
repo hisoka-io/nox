@@ -165,7 +165,8 @@ In hidden mode three parties work together:
 3. **Exit:** starts a request (`HeldRequest`) after a random wait between zero and one interval, which the client
    picks. Every moment is then equally likely for every client. Exits list `held_requests`.
 
-A client whose entry node does not answer steadily gets `NotHidden` for its requests. Reply data arrives at up to
+A client whose entry node does not answer steadily gets `NotHidden` for its requests, and names its replies only on a
+connection that is steady. Reply data arrives at up to
 about 60 KB/s at 500 ms. The entry node itself sees which of its messages are replies, and connecting and
 disconnecting stay visible. The interval can be 250 ms to 2 s; a shorter one costs more and answers sooner.
 
