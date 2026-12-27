@@ -390,6 +390,10 @@ pub struct HttpConfig {
     #[serde(default = "default_http_silence_timeout_secs")]
     pub silence_timeout_secs: u64,
     pub max_response_bytes: usize,
+    /// Reply bytes held at once across all requests, beyond the first 256 KiB of each reply.
+    /// Requests above it get a "busy" answer. At least `max_response_bytes` is allowed.
+    #[serde(default = "default_http_max_buffered_bytes")]
+    pub max_buffered_bytes: usize,
     /// How long an idle upstream connection stays pooled for reuse.
     #[serde(default = "default_http_pool_idle_timeout_secs")]
     pub pool_idle_timeout_secs: u64,
@@ -408,6 +412,10 @@ pub struct HttpConfig {
     /// first out).
     #[serde(default = "default_http_max_cached_hosts")]
     pub max_cached_hosts: usize,
+}
+
+fn default_http_max_buffered_bytes() -> usize {
+    128 * 1024 * 1024
 }
 
 fn default_http_silence_timeout_secs() -> u64 {
@@ -442,6 +450,7 @@ impl Default for HttpConfig {
             request_timeout_secs: 10,
             silence_timeout_secs: default_http_silence_timeout_secs(),
             max_response_bytes: 1024 * 1024,
+            max_buffered_bytes: default_http_max_buffered_bytes(),
             pool_idle_timeout_secs: default_http_pool_idle_timeout_secs(),
             http2_keep_alive_interval_secs: default_http2_keep_alive_interval_secs(),
             warm_interval_secs: default_http_warm_interval_secs(),

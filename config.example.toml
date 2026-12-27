@@ -227,6 +227,7 @@ allow_private_ips = false
 request_timeout_secs = 10
 silence_timeout_secs = 10         # longest silence of an upstream
 max_response_bytes = 1048576      # 1 MB
+max_buffered_bytes = 134217728     # reply bytes held at once across requests; more get a "busy" answer
 # Upstream connection warmth (exit node)
 # pool_idle_timeout_secs = 600
 # http2_keep_alive_interval_secs = 30

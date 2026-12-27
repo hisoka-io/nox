@@ -408,6 +408,17 @@ impl ResponsePacker {
         let shards = data.len().div_ceil(usable);
         let parity = (shards.div_ceil(DATA_PER_PARITY) + RETRY_PARITY)
             .min(fec::MAX_TOTAL_SHARDS.saturating_sub(shards));
+        if parity == 0 {
+            return PendingResponseState {
+                remaining_data: data.to_vec(),
+                continuation: ContinuationState {
+                    original_total_fragments: shards as u32,
+                    fragments_already_sent: 0,
+                    original_data_len: data.len(),
+                    fec: None,
+                },
+            };
+        }
         let chunks: Vec<Vec<u8>> = data.chunks(usable).map(<[u8]>::to_vec).collect();
         let encoded = fec::pad_to_uniform(&chunks)
             .and_then(|(padded, _)| Ok((fec::encode_parity_shards(&padded, parity)?, padded)));
@@ -545,6 +556,19 @@ impl ResponsePacker {
         let usable = Self::usable_per_fragment();
         data_size.div_ceil(usable)
     }
+}
+
+/// SURBs over a one-hop route, for tests.
+#[cfg(test)]
+pub(crate) fn test_surbs(count: usize) -> Vec<Surb> {
+    let key = x25519_dalek::StaticSecret::random_from_rng(rand::thread_rng());
+    let path = [nox_crypto::sphinx::PathHop {
+        public_key: x25519_dalek::PublicKey::from(&key),
+        address: "/ip4/127.0.0.1/tcp/9100".to_string(),
+    }];
+    (0..count)
+        .map(|_| Surb::new(&path, rand::random(), 0).expect("surb").0)
+        .collect()
 }
 
 #[cfg(test)]

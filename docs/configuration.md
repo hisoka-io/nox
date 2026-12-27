@@ -144,6 +144,7 @@ other peer is in one of three reputation tiers: Unknown, Trusted, Penalized.
 | `request_timeout_secs` | `10` | Proxy timeout |
 | `silence_timeout_secs` | `10` | Longest silence of an upstream: until its response headers, and between two parts of the body |
 | `max_response_bytes` | `1048576` | Max response (1 MB) |
+| `max_buffered_bytes` | `134217728` | Reply bytes held at once across all requests, beyond the first 256 KiB of each (128 MiB). Requests above it get a "busy" answer. At least `max_response_bytes` is allowed |
 | `pool_idle_timeout_secs` | `600` | How long an idle upstream connection stays pooled |
 | `http2_keep_alive_interval_secs` | `30` | HTTP/2 PING interval on upstream connections, also while idle (0 = off) |
 | `warm_interval_secs` | `60` | How often recently used upstream origins get a `HEAD /` to keep their connection warm (0 = off) |

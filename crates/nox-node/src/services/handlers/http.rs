@@ -3,7 +3,9 @@
 
 use crate::config::HttpConfig;
 use crate::services::exit_limits::{destination_key, DestinationSlots, KeyedRateLimiter};
-use crate::services::response_packer::{PackResult, PackedPacket, ResponsePacker};
+use crate::services::response_packer::{
+    PackResult, PackedPacket, ResponsePacker, SURB_PAYLOAD_SIZE,
+};
 use crate::services::security;
 use crate::telemetry::metrics::MetricsService;
 use async_trait::async_trait;
@@ -21,6 +23,7 @@ use serde::{Deserialize, Serialize};
 const MAX_INNER_PAYLOAD_SIZE: u64 = 7 * 1024 * 1024;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -107,8 +110,62 @@ struct PinnedUpstream {
     last_used: Instant,
 }
 
+/// Bytes of each reply that need no room in the [`BodyBudget`], so small answers always pass.
+const FREE_BODY_BYTES: usize = 256 * 1024;
+
+/// Reply bytes held at once across all requests of an exit.
+struct BodyBudget {
+    limit: usize,
+    held: AtomicUsize,
+}
+
+/// The reply bytes one request holds. Dropping it gives them back.
+struct HeldBody {
+    budget: Arc<BodyBudget>,
+    bytes: usize,
+    reserved: usize,
+}
+
+impl BodyBudget {
+    fn hold(self: &Arc<Self>) -> HeldBody {
+        HeldBody {
+            budget: self.clone(),
+            bytes: 0,
+            reserved: 0,
+        }
+    }
+}
+
+impl HeldBody {
+    /// Makes room for `more` bytes. `false` when the budget has none.
+    fn grow(&mut self, more: usize) -> bool {
+        let bytes = self.bytes + more;
+        let extra = bytes.saturating_sub(FREE_BODY_BYTES) - self.reserved;
+        let limit = self.budget.limit;
+        let room = self
+            .budget
+            .held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+                held.checked_add(extra).filter(|total| *total <= limit)
+            });
+        if room.is_err() {
+            return false;
+        }
+        self.bytes = bytes;
+        self.reserved += extra;
+        true
+    }
+}
+
+impl Drop for HeldBody {
+    fn drop(&mut self) {
+        self.budget.held.fetch_sub(self.reserved, Ordering::AcqRel);
+    }
+}
+
 pub struct HttpHandler {
     config: HttpConfig,
+    bodies: Arc<BodyBudget>,
     packer: Arc<ResponsePacker>,
     publisher: Arc<dyn IEventPublisher>,
     metrics: MetricsService,
@@ -129,8 +186,13 @@ impl HttpHandler {
         publisher: Arc<dyn IEventPublisher>,
         metrics: MetricsService,
     ) -> Self {
+        let bodies = Arc::new(BodyBudget {
+            limit: config.max_buffered_bytes.max(config.max_response_bytes),
+            held: AtomicUsize::new(0),
+        });
         Self {
             config,
+            bodies,
             packer,
             publisher,
             metrics,
@@ -344,9 +406,16 @@ impl HttpHandler {
             .content_length()
             .map(|cl| cl.min(max_bytes as u64) as usize);
 
+        // Held until the reply is packed.
+        let mut held = self.bodies.hold();
+
         // Streaming path for large (>10 MB) responses: pipelines download+packing.
         if let Some(body_len) = content_length {
             if body_len > 10 * 1024 * 1024 && surbs.len() > 2 {
+                // Whatever the SURBs cannot carry now is held.
+                if !held.grow(body_len.saturating_sub(surbs.len() * SURB_PAYLOAD_SIZE)) {
+                    return self.pack_busy(request_id, surbs);
+                }
                 return self
                     .handle_streaming_response(
                         request_id,
@@ -374,6 +443,9 @@ impl HttpHandler {
                     if remaining == 0 {
                         truncated = true;
                         break;
+                    }
+                    if !held.grow(chunk.len().min(remaining)) {
+                        return self.pack_busy(request_id, surbs);
                     }
                     if chunk.len() > remaining {
                         body_bytes.extend_from_slice(&chunk[..remaining]);
@@ -733,6 +805,11 @@ impl ServiceHandler for HttpHandler {
                 )
                 .map_err(ServiceError::ProcessingFailed)?;
 
+                if reply_surbs.is_empty() {
+                    debug!("HTTP request without a reply block; not sent");
+                    return Ok(());
+                }
+
                 // Whoever knows this number can add SURBs to the response, so it must be
                 // unguessable.
                 let request_id = rand::rngs::OsRng.next_u64();
@@ -1024,9 +1101,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warm_up_sends_head_to_recently_used_upstreams() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    async fn reply_bodies_share_one_budget() {
+        const BODY: usize = 1024 * 1024;
+        // Every body arrives but its last byte, so all of them are held at the same time.
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let upstream = serve(axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let gate = gate.clone();
+                async move {
+                    axum::body::Body::from_stream(async_stream::stream! {
+                        yield Ok::<_, std::io::Error>(vec![7u8; BODY - 1]);
+                        gate.notified().await;
+                        yield Ok(vec![7u8]);
+                    })
+                }
+            }),
+        ))
+        .await;
+        let budget = 2 * BODY;
+        let handler = Arc::new(test_handler(HttpConfig {
+            allow_private_ips: true,
+            max_response_bytes: 2 * BODY,
+            max_buffered_bytes: budget,
+            ..HttpConfig::default()
+        }));
+        let request = ServiceRequest::HttpRequest {
+            method: "GET".into(),
+            url: format!("http://{upstream}/"),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        let mut running = tokio::task::JoinSet::new();
+        for id in 0..8 {
+            let (handler, request) = (handler.clone(), request.clone());
+            running.spawn(async move {
+                let surbs = crate::services::response_packer::test_surbs(2);
+                handler.handle_http_request(id, &request, surbs).await
+            });
+        }
+        let busy = || {
+            let label = vec![("result".to_string(), "busy".to_string())];
+            handler
+                .metrics
+                .http_proxy_requests_total
+                .get_or_create(&label)
+                .get()
+        };
+        // Two of these bodies fit into the budget, a third does not.
+        for _ in 0..6 {
+            running
+                .join_next()
+                .await
+                .expect("task")
+                .expect("join")
+                .expect("answer");
+        }
+        assert_eq!(busy(), 6);
+        assert!(handler.bodies.held.load(Ordering::Acquire) <= budget);
+        while !running.is_empty() {
+            release.notify_waiters();
+            let _ = tokio::time::timeout(Duration::from_millis(50), running.join_next()).await;
+        }
+        assert_eq!(handler.bodies.held.load(Ordering::Acquire), 0);
+    }
 
+    #[tokio::test]
+    async fn warm_up_sends_head_to_recently_used_upstreams() {
         let heads = Arc::new(AtomicUsize::new(0));
         let counted = heads.clone();
         let upstream = serve(axum::Router::new().route(
@@ -1062,8 +1204,6 @@ mod tests {
 
     #[tokio::test]
     async fn pinned_client_returns_redirects_instead_of_following_them() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let hits = Arc::new(AtomicUsize::new(0));
         let counted = hits.clone();
         let target = serve(axum::Router::new().route(
