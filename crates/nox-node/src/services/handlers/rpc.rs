@@ -559,20 +559,16 @@ impl RpcHandler {
             return Err("eth_call requires at least 1 parameter".into());
         }
 
-        let tx_obj = &params[0];
-        let to = parse_address(tx_obj["to"].as_str().ok_or("Missing 'to' field")?)
-            .map_err(|e| format!("Invalid 'to' address: {e}"))?;
-
-        let data = match tx_obj["data"].as_str() {
-            Some(s) => {
-                let hex_str = s.trim_start_matches("0x");
-                hex::decode(hex_str).map_err(|e| format!("Invalid calldata hex: {e}"))?
-            }
-            None => vec![],
-        };
-
-        let call = legacy_call_object(None, Some(to), Some(&data), None);
-        let result: Bytes = self.upstream("eth_call", (call, "latest")).await?;
+        let mut call = call_object(&params[0])?;
+        if call.get("to").is_none() {
+            return Err("Missing 'to' field".into());
+        }
+        if call.get("data").is_none() {
+            call["data"] = "0x".into();
+        }
+        let block = block_param(params.get(1))?;
+        refuse_extra_params(params, 2)?;
+        let result: Bytes = self.upstream("eth_call", (call, block)).await?;
 
         Ok(serde_json::Value::String(format!(
             "0x{}",
@@ -595,7 +591,9 @@ impl RpcHandler {
         )
         .map_err(|e| format!("Invalid address: {e}"))?;
 
-        let balance: U256 = self.upstream("eth_getBalance", (address, "latest")).await?;
+        let block = block_param(params.get(1))?;
+        refuse_extra_params(params, 2)?;
+        let balance: U256 = self.upstream("eth_getBalance", (address, block)).await?;
 
         Ok(serde_json::Value::String(format!("0x{balance:x}")))
     }
@@ -608,28 +606,15 @@ impl RpcHandler {
             return Err("eth_estimateGas requires at least 1 parameter".into());
         }
 
-        let tx_obj = &params[0];
-        let to = tx_obj["to"]
-            .as_str()
-            .map(|to| parse_address(to).map_err(|e| format!("Invalid 'to': {e}")))
-            .transpose()?;
-        let data = tx_obj["data"]
-            .as_str()
-            .map(|data| {
-                hex::decode(data.trim_start_matches("0x"))
-                    .map_err(|e| format!("Invalid calldata hex: {e}"))
-            })
-            .transpose()?;
-        let value = tx_obj["value"]
-            .as_str()
-            .map(|value| {
-                U256::from_str_radix(value.trim_start_matches("0x"), 16)
-                    .map_err(|e| format!("Invalid 'value': {e}"))
-            })
-            .transpose()?;
-
-        let call = legacy_call_object(None, to, data.as_deref(), value);
-        let gas: U256 = self.upstream("eth_estimateGas", (call,)).await?;
+        let call = call_object(&params[0])?;
+        refuse_extra_params(params, 2)?;
+        let gas: U256 = match params.get(1) {
+            None => self.upstream("eth_estimateGas", (call,)).await?,
+            block => {
+                let block = block_param(block)?;
+                self.upstream("eth_estimateGas", (call, block)).await?
+            }
+        };
 
         Ok(serde_json::Value::String(format!("0x{gas:x}")))
     }
@@ -707,7 +692,13 @@ impl RpcHandler {
         let mut from_block = None;
         let mut to_block = None;
 
-        if let Some(address) = filter_obj["address"].as_str() {
+        refuse_extra_params(params, 1)?;
+        refuse_unknown_fields(
+            "eth_getLogs filter",
+            filter_obj,
+            &["address", "fromBlock", "toBlock", "topics"],
+        )?;
+        for address in one_or_many("address", &filter_obj["address"])? {
             addresses.push(parse_address(address).map_err(|e| format!("Invalid address: {e}"))?);
         }
         if let Some(block) = filter_obj["fromBlock"].as_str() {
@@ -736,11 +727,14 @@ impl RpcHandler {
                 }
             } else {
                 // At least one bound is non-numeric (e.g., "latest", "earliest", or missing).
-                // Reject to prevent unbounded queries unless both are absent (which the
-                // RPC node handles with its own limits).
+                // Reject to prevent unbounded queries unless both are absent (the latest block
+                // alone).
                 let has_from = filter_obj.get("fromBlock").is_some();
                 let has_to = filter_obj.get("toBlock").is_some();
-                if (has_from && from_num.is_none()) || (has_to && to_num.is_none()) {
+                if has_from != has_to
+                    || (has_from && from_num.is_none())
+                    || (has_to && to_num.is_none())
+                {
                     return Err(format!(
                         "eth_getLogs requires numeric fromBlock/toBlock for range validation (max {MAX_LOG_BLOCK_RANGE} blocks)"
                     ));
@@ -749,16 +743,24 @@ impl RpcHandler {
         }
 
         let mut topics: [Option<TopicFilter>; 4] = [None, None, None, None];
-        if let Some(requested) = filter_obj["topics"].as_array() {
-            for (slot, topic) in topics.iter_mut().zip(requested) {
-                if let Some(t) = topic.as_str() {
-                    if !t.is_empty() {
-                        let topic_hash =
-                            parse_fixed_hex::<32>(t).map_err(|e| format!("Invalid topic: {e}"))?;
-                        *slot = Some(TopicFilter::One(topic_hash));
-                    }
-                }
-            }
+        let requested = match &filter_obj["topics"] {
+            serde_json::Value::Null => &[][..],
+            serde_json::Value::Array(requested) if requested.len() <= topics.len() => requested,
+            _ => return Err("topics must be a list of at most 4 positions".into()),
+        };
+        for (slot, topic) in topics.iter_mut().zip(requested) {
+            let mut wanted = one_or_many("topic", topic)?
+                .into_iter()
+                .filter(|topic| !topic.is_empty())
+                .map(|topic| {
+                    parse_fixed_hex::<32>(topic).map_err(|e| format!("Invalid topic: {e}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            *slot = match wanted.len() {
+                0 => None,
+                1 => wanted.pop().map(TopicFilter::One),
+                _ => Some(TopicFilter::Any(wanted)),
+            };
         }
 
         let filter = logs_filter(
@@ -790,7 +792,9 @@ impl RpcHandler {
         )
         .map_err(|e| format!("Invalid address: {e}"))?;
 
-        let code: Bytes = self.upstream("eth_getCode", (address, "latest")).await?;
+        let block = block_param(params.get(1))?;
+        refuse_extra_params(params, 2)?;
+        let code: Bytes = self.upstream("eth_getCode", (address, block)).await?;
 
         Ok(serde_json::Value::String(format!(
             "0x{}",
@@ -820,10 +824,12 @@ impl RpcHandler {
         )
         .map_err(|e| format!("Invalid slot: {e}"))?;
 
+        let block = block_param(params.get(2))?;
+        refuse_extra_params(params, 3)?;
         let value: B256 = self
             .upstream(
                 "eth_getStorageAt",
-                (address, U256::from_be_bytes(slot.0), "latest"),
+                (address, U256::from_be_bytes(slot.0), block),
             )
             .await?;
 
@@ -848,8 +854,10 @@ impl RpcHandler {
         )
         .map_err(|e| format!("Invalid address: {e}"))?;
 
+        let block = block_param(params.get(1))?;
+        refuse_extra_params(params, 2)?;
         let count: U256 = self
-            .upstream("eth_getTransactionCount", (address, "latest"))
+            .upstream("eth_getTransactionCount", (address, block))
             .await?;
 
         Ok(serde_json::Value::String(format!("0x{count:x}")))
@@ -972,6 +980,116 @@ impl RpcHandler {
 
 /// Text returned when an upstream answer does not have the expected JSON shape.
 const UPSTREAM_SHAPE_ERROR: &str = "upstream RPC request failed";
+
+/// The strings of a field that holds one string, a list of strings, or nothing.
+fn one_or_many<'a>(name: &str, value: &'a serde_json::Value) -> Result<Vec<&'a str>, String> {
+    let strings = match value {
+        serde_json::Value::Null => Some(Vec::new()),
+        serde_json::Value::String(one) => Some(vec![one.as_str()]),
+        serde_json::Value::Array(many) => many.iter().map(serde_json::Value::as_str).collect(),
+        _ => None,
+    };
+    strings.ok_or_else(|| format!("{name} must be a string or a list of strings"))
+}
+
+fn refuse_unknown_fields(
+    what: &str,
+    object: &serde_json::Value,
+    known: &[&str],
+) -> Result<(), String> {
+    let fields = object
+        .as_object()
+        .ok_or_else(|| format!("{what} must be an object"))?;
+    match fields.keys().find(|field| !known.contains(&field.as_str())) {
+        None => Ok(()),
+        Some(_) => Err(format!(
+            "{what} has a field this exit does not support (supported: {})",
+            known.join(", ")
+        )),
+    }
+}
+
+/// Refuses parameters past the first `known`, such as state overrides.
+fn refuse_extra_params(params: &[serde_json::Value], known: usize) -> Result<(), String> {
+    match params.get(known..) {
+        Some(extra) if extra.iter().any(|param| !param.is_null()) => Err(format!(
+            "this exit supports the first {known} parameters of the call"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The block of a state read, `latest` when none is given.
+fn block_param(value: Option<&serde_json::Value>) -> Result<String, String> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok("latest".into()),
+        Some(serde_json::Value::String(block)) => parse_block_number(block),
+        Some(_) => Err("this exit supports blocks by tag or number".into()),
+    }
+}
+
+/// Numeric fields of a call that go upstream as they are.
+const CALL_QUANTITIES: [&str; 7] = [
+    "gas",
+    "gasPrice",
+    "maxFeePerGas",
+    "maxPriorityFeePerGas",
+    "nonce",
+    "chainId",
+    "type",
+];
+
+/// The call object of `eth_call` and `eth_estimateGas` for the upstream. A field that would be
+/// left out is refused, because the answer would be to another question.
+fn call_object(tx: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut known = vec!["from", "to", "data", "input", "value"];
+    known.extend(CALL_QUANTITIES);
+    refuse_unknown_fields("call", tx, &known)?;
+    let text = |name: &str| match &tx[name] {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(text) => Ok(Some(text.as_str())),
+        _ => Err(format!("'{name}' must be a hex string")),
+    };
+    let address = |name: &str| {
+        text(name)?
+            .map(|text| parse_address(text).map_err(|e| format!("Invalid '{name}' address: {e}")))
+            .transpose()
+    };
+    let quantity = |name: &str| {
+        text(name)?
+            .map(|text| {
+                U256::from_str_radix(text.trim_start_matches("0x"), 16)
+                    .map_err(|e| format!("Invalid '{name}': {e}"))
+            })
+            .transpose()
+    };
+    let data = match (text("data")?, text("input")?) {
+        (Some(data), Some(input)) if data != input => {
+            return Err("'data' and 'input' differ".into());
+        }
+        (data, input) => data.or(input),
+    }
+    .map(|data| {
+        hex::decode(data.trim_start_matches("0x")).map_err(|e| format!("Invalid calldata hex: {e}"))
+    })
+    .transpose()?;
+
+    let mut call = legacy_call_object(
+        address("from")?,
+        address("to")?,
+        data.as_deref(),
+        quantity("value")?,
+    );
+    for name in CALL_QUANTITIES {
+        if let Some(value) = quantity(name)? {
+            call[name] = format!("0x{value:x}").into();
+        }
+    }
+    if tx["type"].is_null() && !tx["maxFeePerGas"].is_null() {
+        call["type"] = "0x02".into();
+    }
+    Ok(call)
+}
 
 /// Block parameter: a tag, or a hex number re-encoded without leading zeros.
 fn parse_block_number(s: &str) -> Result<String, String> {
@@ -1621,6 +1739,101 @@ mod golden_tests {
             let _ = axum::serve(listener, router).await;
         });
         format!("http://{address}/")
+    }
+
+    /// Every part of a read reaches the upstream, or the read is refused.
+    #[tokio::test]
+    async fn reads_are_carried_whole_or_refused() {
+        let (url, requests) = upstream().await;
+        let handler = RpcHandler::new_simulation(
+            Arc::new(ResponsePacker::new()),
+            nox_core::NoopPublisher::arc(),
+            &url,
+            &crate::config::ChainRpcConfig::default(),
+            MetricsService::new(),
+        )
+        .expect("handler");
+        let (a, b) = (
+            "0xad911ca217c6dc779fce6a6538bdda3071c38e7e",
+            "0x74486dc1ac551e5cd3f4eef80727cc9d50d3abe9",
+        );
+        let (t1, t2) = (
+            format!("0x{}", "11".repeat(32)),
+            format!("0x{}", "22".repeat(32)),
+        );
+        let range = |mut filter: Value| {
+            filter["fromBlock"] = json!("0x1");
+            filter["toBlock"] = json!("0x2");
+            json!([filter])
+        };
+        for (method, params, field, sent) in [
+            (
+                "eth_getLogs",
+                range(json!({"address": [a, b]})),
+                "/0/address",
+                json!([a, b]),
+            ),
+            (
+                "eth_getLogs",
+                range(json!({"topics": [[t1, t2]]})),
+                "/0/topics",
+                json!([[t1, t2]]),
+            ),
+            (
+                "eth_call",
+                json!([{"to": a, "input": "0xc0ff"}]),
+                "/0/data",
+                json!("0xc0ff"),
+            ),
+            (
+                "eth_call",
+                json!([{"to": a, "from": b}]),
+                "/0/from",
+                json!(b),
+            ),
+            ("eth_call", json!([{"to": a}, "0x10"]), "/1", json!("0x10")),
+            ("eth_getBalance", json!([a, "0x10"]), "/1", json!("0x10")),
+            ("eth_getCode", json!([a, "0x10"]), "/1", json!("0x10")),
+            (
+                "eth_getStorageAt",
+                json!([a, t1, "0x10"]),
+                "/2",
+                json!("0x10"),
+            ),
+            (
+                "eth_getTransactionCount",
+                json!([a, "pending"]),
+                "/1",
+                json!("pending"),
+            ),
+        ] {
+            let _ = handler.execute_rpc(method, params).await;
+            let seen = std::mem::take(&mut *requests.lock().expect("requests"));
+            let upstream_params = &seen[0]["params"];
+            assert_eq!(
+                upstream_params.pointer(field),
+                Some(&sent),
+                "{method}: {seen:?}"
+            );
+        }
+        for (method, params) in [
+            ("eth_getLogs", json!([{"blockHash": t1}])),
+            ("eth_getLogs", json!([{"fromBlock": "0x1"}])),
+            ("eth_getLogs", range(json!({"address": {"a": 1}}))),
+            ("eth_getLogs", range(json!({"topics": [7]}))),
+            ("eth_call", json!([{"to": a, "accessList": []}])),
+            ("eth_call", json!([{"to": a}, {"blockHash": t1}])),
+            (
+                "eth_call",
+                json!([{"to": a}, "latest", {a: {"balance": "0x1"}}]),
+            ),
+        ] {
+            assert!(
+                handler.execute_rpc(method, params.clone()).await.is_err(),
+                "{params}"
+            );
+            assert!(requests.lock().expect("requests").is_empty(), "{params}");
+        }
     }
 
     /// A 100 KB reply to a request with two reply blocks waits for more of them, and one block
