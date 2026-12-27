@@ -95,6 +95,9 @@ pub struct PackResult {
 const DATA_PER_PARITY: usize = 4;
 /// and this many more for a client that asks again because fragments are missing.
 const RETRY_PARITY: usize = 8;
+/// Parity shards of a response that fits into one round: one per [`DATA_PER_PARITY`] data shards
+/// and this many more. Every exit uses the same number; further spare SURBs stay unused.
+const SPARE_PARITY: usize = 1;
 
 pub struct ResponsePacker {
     metrics: Option<MetricsService>,
@@ -158,7 +161,7 @@ impl ResponsePacker {
         RESPONSE_FRAGMENT_DATA_SIZE
     }
 
-    /// Extra SURBs beyond data needs become FEC parity shards.
+    /// SURBs beyond the data carry parity, up to a fixed share of the data.
     /// Fewer SURBs than needed triggers a `NeedMoreSurbs` distress signal.
     pub fn pack_response(
         &self,
@@ -217,7 +220,7 @@ impl ResponsePacker {
             .collect();
 
         // FEC: RS GF(2^8) supports max 255 total shards; clamp or skip accordingly.
-        let mut p = surbs.len() - d;
+        let mut p = (surbs.len() - d).min(d.div_ceil(DATA_PER_PARITY) + SPARE_PARITY);
         let all_fragments = if p > 0 && d > 0 {
             let max_parity = fec::MAX_TOTAL_SHARDS.saturating_sub(d);
             if max_parity == 0 {
@@ -982,17 +985,23 @@ mod tests {
     #[test]
     fn test_fec_parity_clamped_to_255_limit() {
         let packer = ResponsePacker::new();
-        let data = vec![0x42u8; ResponsePacker::usable_per_fragment() + 1];
-        assert_eq!(packer.surbs_needed(data.len()), 2);
+        let data = vec![0x42u8; 250 * ResponsePacker::usable_per_fragment()];
+        let pack = packer
+            .pack_response(2, &data, make_test_surbs(300))
+            .unwrap();
+        assert_eq!(pack.packets.len(), 255, "250 data and 5 parity shards");
+    }
 
-        // Two SURBs more than the 255 shards a block can hold.
-        let surbs = make_test_surbs(257);
-        let pack = packer.pack_response(2, &data, surbs).unwrap();
-        assert_eq!(
-            pack.packets.len(),
-            255,
-            "should clamp to 255 total (2 data + 253 parity)"
-        );
+    #[test]
+    fn spare_reply_blocks_carry_a_fixed_share_of_parity() {
+        let packer = ResponsePacker::new();
+        for (fragments, surbs, packets) in [(1, 45, 3), (1, 2, 2), (4, 45, 6), (8, 9, 9)] {
+            let data = vec![1u8; fragments * RESPONSE_FRAGMENT_DATA_SIZE];
+            let pack = packer
+                .pack_response(3, &data, make_test_surbs(surbs))
+                .unwrap();
+            assert_eq!(pack.packets.len(), packets, "{fragments} with {surbs}");
+        }
     }
 
     #[test]

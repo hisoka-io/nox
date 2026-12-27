@@ -112,8 +112,9 @@ Node behaviour with `relayer.surb_formats = "both"` (default):
 - A relay that sees the flag sends the packet on with a fresh identifier, whatever identifier it arrived with.
 - An entry that sees the flag on the final hop files the reply under its delivery ID only, and only when the
   packet came over P2P from an admitted peer. Packets submitted over HTTP are never filed.
-- Delivery-keyed replies live in their own store: at most 1,000 entries and 64 MiB, and no single previous-hop
-  peer may hold more than 25% of either. They never push handle-keyed replies out.
+- Delivery-keyed replies live in their own store: at most 2,000 entries and 64 MiB, and no single previous-hop
+  peer may hold more than 25% of either; a peer at its share gives up its own oldest reply. They never push
+  handle-keyed replies out.
 - Claim, WebSocket and SSE return each reply as `reply-0-{the ID it was claimed with}`.
 - The node lists `surb_v2` in `capabilities` in `/metrics/json` (and, on exits, `paid_v2` with paid execution and
   `tunnel_v1` with `[tunnel] enabled = true`).
@@ -127,7 +128,7 @@ other SURB.
 
 Reed-Solomon FEC on SURB responses handles packet loss without retransmission round-trips. In a mixnet, each ARQ retry adds a full round-trip through Poisson delays. FEC trades bandwidth for latency.
 
-**Encoding**: Fragment response into D data shards of 30,699 bytes (`RESPONSE_FRAGMENT_DATA_SIZE`, which clients mirror as `USABLE_RESPONSE_PER_SURB`), generate P parity shards (P = ceil(D * fec_ratio), default 0.3). Any D-of-(D+P) shards suffice for recovery. A fragment adds 25 bytes of framing (37 with FEC metadata), and the largest reply fragment with its `ServiceResponse` wrapper and reply tag fits one SURB body.
+**Encoding**: Fragment response into D data shards of 30,699 bytes (`RESPONSE_FRAGMENT_DATA_SIZE`, which clients mirror as `USABLE_RESPONSE_PER_SURB`), generate P parity shards (the spare SURBs of the request, at most one per four data shards plus one). Any D-of-(D+P) shards suffice for recovery. A fragment adds 25 bytes of framing (37 with FEC metadata), and the largest reply fragment with its `ServiceResponse` wrapper and reply tag fits one SURB body.
 
 **Limits**: 255 shards per FEC group (GF(2^8)), 9,500 fragments per message. Forward messages are at most 6,553,600 bytes; larger responses arrive over several SURB rounds.
 
