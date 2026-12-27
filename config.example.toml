@@ -272,6 +272,9 @@ claim_wait_max_ms = 20000
 claim_wait_max_concurrent = 256
 # Reply IDs one WebSocket connection may subscribe to; further IDs are ignored.
 ws_max_subscriptions = 65536
+# WebSocket and event stream connections open at once, in all and per client.
+push_max_connections = 1024
+push_max_connections_per_client = 32
 
 # Exit dispatch lanes: each payload type has its own queue and concurrency limit.
 # Payloads beyond queue_capacity are dropped and counted in

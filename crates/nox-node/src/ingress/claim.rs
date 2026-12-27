@@ -7,9 +7,12 @@
 //! client talking to a v1 node gets that same v1 answer, which it recognises
 //! by its `Content-Type`.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
@@ -133,6 +136,67 @@ impl ClaimRequest {
 /// Default for `ingress.ws_max_subscriptions`.
 pub const DEFAULT_WS_MAX_SUBSCRIPTIONS: usize = 65_536;
 
+/// Default for `ingress.push_max_connections`.
+pub const DEFAULT_PUSH_MAX_CONNECTIONS: usize = 1_024;
+/// Default for `ingress.push_max_connections_per_client`.
+pub const DEFAULT_PUSH_MAX_CONNECTIONS_PER_CLIENT: usize = 32;
+
+/// WebSocket and event stream connections open at once, in all and per client address.
+#[derive(Debug)]
+pub struct PushSlots {
+    total: usize,
+    per_client: usize,
+    held: Mutex<HashMap<Option<IpAddr>, usize>>,
+}
+
+/// One open connection in [`PushSlots`], given back when dropped.
+#[derive(Debug)]
+pub struct PushSlot {
+    slots: Arc<PushSlots>,
+    client: Option<IpAddr>,
+}
+
+impl PushSlots {
+    #[must_use]
+    pub fn new(total: usize, per_client: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            per_client,
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A place for `client`, or `None` when it or the node has no more. A client without a known
+    /// address counts in the total only.
+    #[must_use]
+    pub fn take(self: &Arc<Self>, client: Option<IpAddr>) -> Option<PushSlot> {
+        let mut held = self.held.lock();
+        let of_client = held.get(&client).copied().unwrap_or(0);
+        if held.values().sum::<usize>() >= self.total
+            || (client.is_some() && of_client >= self.per_client)
+        {
+            return None;
+        }
+        held.insert(client, of_client + 1);
+        Some(PushSlot {
+            slots: self.clone(),
+            client,
+        })
+    }
+}
+
+impl Drop for PushSlot {
+    fn drop(&mut self) {
+        let mut held = self.slots.held.lock();
+        if let Some(n) = held.get_mut(&self.client) {
+            *n -= 1;
+            if *n == 0 {
+                held.remove(&self.client);
+            }
+        }
+    }
+}
+
 /// Long-poll limits shared by every claim.
 #[derive(Debug, Clone)]
 pub struct ClaimSettings {
@@ -142,6 +206,8 @@ pub struct ClaimSettings {
     pub wait_slots: Arc<Semaphore>,
     /// Most reply IDs one WebSocket connection may subscribe to.
     pub ws_max_subscriptions: usize,
+    /// WebSocket and event stream connections open at once.
+    pub push_slots: Arc<PushSlots>,
 }
 
 impl ClaimSettings {
@@ -151,7 +217,18 @@ impl ClaimSettings {
             wait_max,
             wait_slots: Arc::new(Semaphore::new(max_concurrent_waits)),
             ws_max_subscriptions: DEFAULT_WS_MAX_SUBSCRIPTIONS,
+            push_slots: PushSlots::new(
+                DEFAULT_PUSH_MAX_CONNECTIONS,
+                DEFAULT_PUSH_MAX_CONNECTIONS_PER_CLIENT,
+            ),
         }
+    }
+
+    /// Sets how many WebSocket and event stream connections may be open at once.
+    #[must_use]
+    pub fn with_push_limits(mut self, total: usize, per_client: usize) -> Self {
+        self.push_slots = PushSlots::new(total, per_client);
+        self
     }
 
     /// Sets the per-connection WebSocket subscription cap.

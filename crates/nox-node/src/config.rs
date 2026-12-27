@@ -557,6 +557,10 @@ pub struct IngressConfig {
     /// Most reply IDs one WebSocket connection (`/api/v1/ws`) may subscribe
     /// to; further IDs are ignored.
     pub ws_max_subscriptions: usize,
+    /// WebSocket and event stream connections open at once.
+    pub push_max_connections: usize,
+    /// WebSocket and event stream connections open at once from one client address.
+    pub push_max_connections_per_client: usize,
 }
 
 /// Default for `ingress.claim_retain_grace_ms`.
@@ -577,6 +581,9 @@ impl Default for IngressConfig {
             claim_wait_max_ms: crate::ingress::claim::DEFAULT_CLAIM_WAIT_MAX_MS,
             claim_wait_max_concurrent: crate::ingress::claim::DEFAULT_CLAIM_WAIT_MAX_CONCURRENT,
             ws_max_subscriptions: crate::ingress::claim::DEFAULT_WS_MAX_SUBSCRIPTIONS,
+            push_max_connections: crate::ingress::claim::DEFAULT_PUSH_MAX_CONNECTIONS,
+            push_max_connections_per_client:
+                crate::ingress::claim::DEFAULT_PUSH_MAX_CONNECTIONS_PER_CLIENT,
         }
     }
 }
@@ -619,8 +626,17 @@ impl IngressConfig {
                     .to_string(),
             );
         }
-        if self.ws_max_subscriptions == 0 {
-            errors.push("ingress.ws_max_subscriptions must be at least 1".to_string());
+        for (name, value) in [
+            ("ws_max_subscriptions", self.ws_max_subscriptions),
+            ("push_max_connections", self.push_max_connections),
+            (
+                "push_max_connections_per_client",
+                self.push_max_connections_per_client,
+            ),
+        ] {
+            if value == 0 {
+                errors.push(format!("ingress.{name} must be at least 1"));
+            }
         }
         for origin in &self.cors_allowed_origins {
             let is_http_origin = (origin.starts_with("https://") || origin.starts_with("http://"))

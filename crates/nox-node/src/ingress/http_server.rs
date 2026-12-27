@@ -20,13 +20,12 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures::stream::Stream;
 use nox_core::events::NoxEvent;
 use nox_core::traits::interfaces::IEventPublisher;
 use nox_crypto::sphinx::packet::PACKET_SIZE;
@@ -36,10 +35,10 @@ use tracing::{debug, warn};
 
 use super::claim::{
     base64_item, encode_base64_json, encode_batch, encode_json, ClaimEncoding, ClaimRequest,
-    ClaimSettings, CLAIM_BATCH_CONTENT_TYPE, CLAIM_FEATURES, CLAIM_FEATURES_HEADER, CLAIM_VERSION,
-    CLAIM_VERSION_HEADER, CLAIM_WAIT_MAX_HEADER,
+    ClaimSettings, PushSlot, CLAIM_BATCH_CONTENT_TYPE, CLAIM_FEATURES, CLAIM_FEATURES_HEADER,
+    CLAIM_VERSION, CLAIM_VERSION_HEADER, CLAIM_WAIT_MAX_HEADER,
 };
-use super::policy::{cors_layer, rate_limit, IngressRateLimiter};
+use super::policy::{cors_layer, rate_limit, ClientKey, IngressRateLimiter};
 use super::response_buffer::{
     parse_surb_id, surb_id_from_packet_id, ClaimMode, ClaimedReply, ResponseBuffer, SurbId,
     SURB_ID_HEX_LEN,
@@ -241,15 +240,43 @@ async fn inject_packet(State(state): State<Arc<IngressState>>, body: Bytes) -> i
     }
 }
 
-/// Valid SURB IDs from a WebSocket `subscribe`/`unsubscribe` message; malformed ones are ignored.
-fn ws_message_surb_ids(msg: &serde_json::Value) -> Vec<SurbId> {
-    valid_surb_ids(
-        msg.get("surb_ids")
-            .and_then(|v| v.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str()),
-    )
+/// Largest WebSocket message read from a client: room for about 15,000 reply IDs.
+const WS_MAX_MESSAGE_BYTES: usize = 512 * 1024;
+
+/// A WebSocket `subscribe` or `unsubscribe` message. Other fields are ignored.
+#[derive(Deserialize)]
+struct WsRequest {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    surb_ids: Vec<WsSurbId>,
+    #[serde(default)]
+    encoding: Option<String>,
+}
+
+/// A reply ID in a WebSocket message, `None` when malformed.
+struct WsSurbId(Option<SurbId>);
+
+impl<'de> Deserialize<'de> for WsSurbId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Id;
+        impl serde::de::Visitor<'_> for Id {
+            type Value = WsSurbId;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a reply ID")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<WsSurbId, E> {
+                Ok(WsSurbId(parse_surb_id(id)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<WsSurbId, E> {
+                Ok(WsSurbId(None))
+            }
+        }
+        deserializer.deserialize_any(Id)
+    }
 }
 
 /// Adds `ids` to a connection's subscriptions up to `cap` entries. Returns how
@@ -549,80 +576,109 @@ async fn health(State(state): State<Arc<IngressState>>) -> impl IntoResponse {
 ///   `{"type":"response","id":"...","data_b64":"...","reclaimed":false}` - base64
 async fn ws_upgrade(
     State(state): State<Arc<IngressState>>,
+    client: Option<Extension<ClientKey>>,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    let Some(slot) = push_slot(&state, "ws", client) else {
+        return push_refused();
+    };
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(|socket| async move {
+            ws_handler(socket, state).await;
+            drop(slot);
+        })
+}
+
+/// A place for a WebSocket or event stream connection, counted under `endpoint`.
+fn push_slot(
+    state: &IngressState,
+    endpoint: &str,
+    client: Option<Extension<ClientKey>>,
+) -> Option<PushSlot> {
+    let slot = state
+        .claim
+        .push_slots
+        .take(client.map(|Extension(ClientKey(ip))| ip));
+    let status = if slot.is_some() { "accepted" } else { "busy" };
     state
         .metrics
         .ingress_http_requests_total
         .get_or_create(&vec![
-            ("endpoint".to_string(), "ws".to_string()),
-            ("status".to_string(), "accepted".to_string()),
+            ("endpoint".to_string(), endpoint.to_string()),
+            ("status".to_string(), status.to_string()),
         ])
         .inc();
-    ws.on_upgrade(|socket| ws_handler(socket, state))
+    slot
+}
+
+fn push_refused() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [("retry-after", "10")],
+        "Too many open connections; claim replies with POST /api/v1/responses/claim",
+    )
+        .into_response()
 }
 
 async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
     let mut subscribed: HashSet<SurbId> = HashSet::new();
     let mut base64 = false;
-    let poll_interval = Duration::from_millis(100);
-    let ping_interval = Duration::from_secs(15);
-    let timeout = Duration::from_mins(5);
-    let start = Instant::now();
-    let mut last_ping = Instant::now();
+    // Wakes the connection when a reply is stored under one of its IDs.
+    let mut waiter = state.response_buffer.waiter(&[]);
+    let mut ping = tokio::time::interval(Duration::from_secs(15));
+    ping.tick().await;
+    let end = tokio::time::sleep(Duration::from_mins(5));
+    tokio::pin!(end);
 
     loop {
-        if start.elapsed() > timeout {
-            break;
-        }
-
-        // Send periodic ping to keep connection alive through proxies
-        if last_ping.elapsed() >= ping_interval {
-            if socket.send(Message::Ping(vec![])).await.is_err() {
-                break;
-            }
-            last_ping = Instant::now();
-        }
-
-        // Check for client messages or response notification (non-blocking)
         tokio::select! {
             msg_result = socket.recv() => {
                 match msg_result {
                     Some(Ok(Message::Text(text))) => {
-                        if let Ok(msg) = serde_json::from_str::<serde_json::Value>(&text) {
-                            let msg_type = msg.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                            let ids = ws_message_surb_ids(&msg);
-                            if let Some(encoding) = msg.get("encoding").and_then(|v| v.as_str()) {
-                                base64 = ClaimEncoding::from_field(encoding) == ClaimEncoding::Base64;
-                            }
-
-                            match msg_type {
-                                "subscribe" => {
-                                    let cap = state.claim.ws_max_subscriptions;
-                                    let rejected = add_ws_subscriptions(&mut subscribed, ids, cap);
-                                    if rejected > 0 {
-                                        debug!(rejected, cap, "WebSocket subscription cap reached");
-                                        count_claim_event(&state, "ws_subscribe_capped", rejected);
-                                    }
+                        let Ok(msg) = serde_json::from_str::<WsRequest>(&text) else {
+                            continue;
+                        };
+                        let ids = msg.surb_ids.into_iter().filter_map(|id| id.0);
+                        if let Some(encoding) = msg.encoding {
+                            base64 = ClaimEncoding::from_field(&encoding) == ClaimEncoding::Base64;
+                        }
+                        match msg.kind.as_str() {
+                            "subscribe" => {
+                                let cap = state.claim.ws_max_subscriptions;
+                                let rejected = add_ws_subscriptions(&mut subscribed, ids, cap);
+                                if rejected > 0 {
+                                    debug!(rejected, cap, "WebSocket subscription cap reached");
+                                    count_claim_event(&state, "ws_subscribe_capped", rejected);
                                 }
-                                "unsubscribe" => {
-                                    for id in &ids {
-                                        subscribed.remove(id);
-                                    }
-                                }
-                                _ => {}
+                                // Registered before the check below, so no reply is missed.
+                                let ids: Vec<SurbId> = subscribed.iter().copied().collect();
+                                waiter = state.response_buffer.waiter(&ids);
                             }
+                            "unsubscribe" => {
+                                for id in ids {
+                                    subscribed.remove(&id);
+                                }
+                                continue;
+                            }
+                            _ => continue,
                         }
                     }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => break,
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => continue,
                 }
             }
-            () = state.response_buffer.notified() => {}
-            () = tokio::time::sleep(poll_interval) => {}
+            () = waiter.notified() => {}
+            _ = ping.tick() => {
+                // Keeps the connection open through proxies.
+                if socket.send(Message::Ping(vec![])).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+            () = &mut end => break,
         }
 
-        // Check response buffer for any matching SURBs
         if subscribed.is_empty() {
             continue;
         }
@@ -670,8 +726,12 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
 /// The stream closes after 60s or when all SURB IDs have been consumed.
 async fn stream_responses(
     State(state): State<Arc<IngressState>>,
+    client: Option<Extension<ClientKey>>,
     Query(query): Query<StreamQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> axum::response::Response {
+    let Some(slot) = push_slot(&state, "stream", client) else {
+        return push_refused();
+    };
     let surb_ids = valid_surb_ids(query.surb_ids.split(',').map(str::trim));
     let base64 = query
         .encoding
@@ -680,16 +740,8 @@ async fn stream_responses(
 
     let buffer = state.response_buffer.clone();
 
-    state
-        .metrics
-        .ingress_http_requests_total
-        .get_or_create(&vec![
-            ("endpoint".to_string(), "stream".to_string()),
-            ("status".to_string(), "accepted".to_string()),
-        ])
-        .inc();
-
     let stream = async_stream::stream! {
+        let _slot = slot;
         let start = Instant::now();
         let timeout = Duration::from_mins(1);
         let poll_interval = Duration::from_millis(100);
@@ -705,7 +757,7 @@ async fn stream_responses(
                 } else {
                     serde_json::json!({ "id": id, "data": data })
                 };
-                yield Ok(Event::default().data(json.to_string()));
+                yield Ok::<_, Infallible>(Event::default().data(json.to_string()));
 
                 let consumed = surb_id_from_packet_id(id);
                 remaining.retain(|sid| Some(*sid) != consumed);
@@ -722,7 +774,9 @@ async fn stream_responses(
         }
     };
 
-    Sse::new(stream).keep_alive(KeepAlive::default())
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 #[cfg(test)]
@@ -967,6 +1021,68 @@ mod tests {
         server.abort();
     }
 
+    async fn serve(state: Arc<IngressState>) -> std::net::SocketAddr {
+        let app = IngressServer::router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        addr
+    }
+
+    #[tokio::test]
+    async fn an_oversized_websocket_message_closes_the_connection() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let addr = serve(test_state(false)).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"))
+            .await
+            .unwrap();
+        // Refused from the frame header on, so the send itself may fail.
+        let _ = ws.send(WsMessage::Text(" ".repeat(1024 * 1024))).await;
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(message)) = ws.next().await {
+                if matches!(message, WsMessage::Close(_)) {
+                    break;
+                }
+            }
+        });
+        closed.await.expect("the node closes the connection");
+    }
+
+    #[tokio::test]
+    async fn open_push_connections_are_limited() {
+        let state = Arc::new(IngressState {
+            event_publisher: Arc::new(MockPublisher { should_fail: false }),
+            response_buffer: Arc::new(ResponseBuffer::new()),
+            metrics: MetricsService::new(),
+            long_poll_timeout: Duration::from_secs(30),
+            min_pow_difficulty: 0,
+            claim: ClaimSettings::default().with_push_limits(2, 1),
+        });
+        let addr = serve(state).await;
+        let connect = || tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"));
+        let first = connect().await.expect("first");
+        let _second = connect().await.expect("second");
+        assert!(connect().await.is_err(), "over the total");
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while connect().await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a closed connection gives its place back");
+
+        let slots_of_one = super::super::claim::PushSlots::new(10, 1);
+        let client = Some(std::net::IpAddr::from([203, 0, 113, 1]));
+        let held = slots_of_one.take(client).expect("free");
+        assert!(slots_of_one.take(client).is_none(), "one per client");
+        assert!(slots_of_one.take(None).is_some());
+        drop(held);
+        assert!(slots_of_one.take(client).is_some());
+    }
+
     #[tokio::test]
     async fn test_inject_packet_accepted() {
         let state = test_state(false);
@@ -1119,11 +1235,12 @@ mod tests {
             "type": "subscribe",
             "surb_ids": ["", "-", "rpc", "reply", 7, SURB_A],
         });
-        assert_eq!(
-            ws_message_surb_ids(&msg),
-            vec![parse_surb_id(SURB_A).unwrap()]
-        );
-        assert!(ws_message_surb_ids(&serde_json::json!({ "type": "subscribe" })).is_empty());
+        let ids = |msg: serde_json::Value| -> Vec<SurbId> {
+            let msg: WsRequest = serde_json::from_str(&msg.to_string()).unwrap();
+            msg.surb_ids.into_iter().filter_map(|id| id.0).collect()
+        };
+        assert_eq!(ids(msg), vec![parse_surb_id(SURB_A).unwrap()]);
+        assert!(ids(serde_json::json!({ "type": "subscribe" })).is_empty());
     }
 
     #[tokio::test]

@@ -180,7 +180,9 @@ least 1. The 15 s proxy timeouts of the exit's RPC and broadcast services still 
 | `claim_retain_grace_ms` | `20000` | How long a reply returned by a retaining claim stays re-claimable after its first claim (claim protocol v2, [claim-api.md](claim-api.md)) |
 | `claim_wait_max_ms` | `20000` | Longest claim long-poll honoured; 0 answers claims at once |
 | `claim_wait_max_concurrent` | `256` | Claims that may long-poll at once |
-| `ws_max_subscriptions` | `65536` | Reply IDs one WebSocket connection may subscribe to; further IDs are ignored |
+| `ws_max_subscriptions` | `65536` | Reply IDs one WebSocket connection may subscribe to; further IDs are ignored. One message may have 512 KiB, about 15,000 IDs |
+| `push_max_connections` | `1024` | WebSocket and event stream connections open at once; more get 503 and claim over HTTP |
+| `push_max_connections_per_client` | `32` | The same, from one client address |
 
 ### `[exit_workers]` (exit node)
 

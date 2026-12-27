@@ -113,10 +113,14 @@ fn client_bucket(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// The address a request was limited under, for handlers behind [`rate_limit`].
+#[derive(Debug, Clone, Copy)]
+pub struct ClientKey(pub IpAddr);
+
 /// Middleware: answers 429 once a client IP exceeds its token bucket.
 pub async fn rate_limit(
     State(limiter): State<Arc<IngressRateLimiter>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let peer = request
@@ -141,6 +145,7 @@ pub async fn rate_limit(
             )
                 .into_response();
         }
+        request.extensions_mut().insert(ClientKey(key));
     }
     next.run(request).await
 }

@@ -126,6 +126,9 @@ impl From<nox_core::InfrastructureError> for MixnetClientError {
     }
 }
 
+/// Reply IDs in one WebSocket message. An entry node reads messages up to 512 KiB.
+const IDS_PER_SUBSCRIBE: usize = 4_096;
+
 const FORWARD_FRAGMENT_CHUNK_SIZE: usize = MAX_PAYLOAD_SIZE - 32;
 /// Max replenishment rounds before giving up (matches SDK).
 const MAX_REPLENISHMENT_ROUNDS: u32 = 50;
@@ -379,8 +382,8 @@ impl MixnetClient {
 
         // Subscribe all active SURBs
         let ids: Vec<_> = self.surb_registry.read().keys().map(hex::encode).collect();
-        if !ids.is_empty() {
-            let msg = subscribe_message(&ids);
+        for ids in ids.chunks(IDS_PER_SUBSCRIBE) {
+            let msg = subscribe_message(ids);
             let _ = ws_tx.send(WsMessage::Text(msg.to_string())).await;
         }
 
@@ -416,8 +419,8 @@ impl MixnetClient {
                     }
                 }
                 new_ids = sub_rx.recv() => {
-                    if let Some(ids) = new_ids {
-                        let msg = subscribe_message(&ids);
+                    for ids in new_ids.iter().flat_map(|ids| ids.chunks(IDS_PER_SUBSCRIBE)) {
+                        let msg = subscribe_message(ids);
                         let _ = ws_tx.send(WsMessage::Text(msg.to_string())).await;
                     }
                 }
