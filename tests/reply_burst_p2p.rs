@@ -34,20 +34,24 @@ struct Node {
 }
 
 async fn start(max_concurrent_streams: usize) -> Node {
+    // Only the stream limit is under test here, not the per-peer rate limit.
+    let mut config = NoxConfig::default();
+    config.network.max_concurrent_streams = max_concurrent_streams;
+    let rate = &mut config.network.rate_limit;
+    rate.burst_unknown = 10_000;
+    rate.rate_unknown = 10_000;
+    start_with(config).await
+}
+
+async fn start_with(mut config: NoxConfig) -> Node {
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(NodeStore::new(dir.path()).expect("db"));
     let bus = TokioEventBus::new(4096);
     let publisher: Arc<dyn IEventPublisher> = Arc::new(bus.clone());
     let subscriber: Arc<dyn IEventSubscriber> = Arc::new(bus.clone());
-    let mut config = NoxConfig::default();
     config.p2p_port = 0;
     config.p2p_listen_addr = "127.0.0.1".into();
     config.p2p_identity_path = dir.path().join("id.key").to_string_lossy().into_owned();
-    config.network.max_concurrent_streams = max_concurrent_streams;
-    // Only the stream limit is under test here, not the per-peer rate limit.
-    let rate = &mut config.network.rate_limit;
-    rate.burst_unknown = 10_000;
-    rate.rate_unknown = 10_000;
 
     let topology = Arc::new(TopologyManager::new(db.clone(), subscriber.clone(), None));
     let (tx, rx) = oneshot::channel();
@@ -172,5 +176,22 @@ async fn reply_bursts_reach_an_rc8_hop_whole() {
 
     for reply in 0..2 {
         assert_eq!(burst(&exit, &hop).await, REPLY_FRAGMENTS, "reply {reply}");
+    }
+}
+
+/// Two registered nodes on the default config: large replies cross the link whole, and the
+/// link outlives them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reply_bursts_cross_a_link_with_the_default_limits() {
+    let exit = start_with(NoxConfig::default()).await;
+    let hop = start_with(NoxConfig::default()).await;
+    link(&exit, &hop).await;
+    let mut events = hop.bus.subscribe();
+
+    for reply in 0..2 {
+        assert_eq!(burst(&exit, &hop).await, REPLY_FRAGMENTS, "reply {reply}");
+    }
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, NoxEvent::PeerDisconnected { .. }));
     }
 }

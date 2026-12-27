@@ -165,8 +165,11 @@ max_concurrent_streams = 256      # inbound packet streams served at once per co
 max_packets_in_flight_per_peer = 48  # open packet requests per peer; later packets wait in order
 max_queued_packets_per_peer = 512    # packets held per peer beyond those (16 MiB)
 
-# Graduated rate limiting (packets/sec by reputation tier)
+# Packets per second between nodes. Registered nodes have their own limit and are never disconnected by it;
+# the reputation tiers below apply to every other peer.
 [network.rate_limit]
+burst_member = 1000
+rate_member = 1000
 burst_unknown = 50
 rate_unknown = 100
 burst_trusted = 100

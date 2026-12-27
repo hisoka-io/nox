@@ -89,6 +89,14 @@ impl NodeRole {
 
 #[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct RateLimitConfig {
+    /// Packets a registered node may send in one burst. A large reply crosses a
+    /// link as one burst: 6 MB are about 250 packets.
+    #[serde(default = "default_burst_member")]
+    pub burst_member: u32,
+    /// Packets per second from a registered node after its burst. Packets above
+    /// it are dropped; the link to a registered node stays open.
+    #[serde(default = "default_rate_member")]
+    pub rate_member: u32,
     pub burst_unknown: u32,
     pub rate_unknown: u32,
     pub burst_trusted: u32,
@@ -104,6 +112,14 @@ pub struct RateLimitConfig {
     pub inactive_peer_ttl_secs: u64,
 }
 
+const fn default_burst_member() -> u32 {
+    1_000
+}
+
+const fn default_rate_member() -> u32 {
+    1_000
+}
+
 fn default_inactive_peer_ttl_secs() -> u64 {
     600
 }
@@ -111,6 +127,8 @@ fn default_inactive_peer_ttl_secs() -> u64 {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
+            burst_member: default_burst_member(),
+            rate_member: default_rate_member(),
             burst_unknown: 50,
             rate_unknown: 100,
             burst_trusted: 100,

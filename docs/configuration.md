@@ -92,10 +92,12 @@ configured gas buffer, and set quote and aggregate pending-gas ceilings above th
 
 ### `[network.rate_limit]`
 
-Three reputation tiers: Unknown, Trusted, Penalized.
+Registered nodes have a limit of their own. Packets above it are dropped one by one, and the link stays open. Every
+other peer is in one of three reputation tiers: Unknown, Trusted, Penalized.
 
 | Field | Default | Description |
 |---|---|---|
+| `burst_member` / `rate_member` | 1000 / 1000 | Registered nodes. A 6 MB reply crosses a link as a burst of about 250 packets |
 | `burst_unknown` / `rate_unknown` | 50 / 100 | Unknown peers |
 | `burst_trusted` / `rate_trusted` | 100 / 200 | Trusted peers |
 | `burst_penalized` / `rate_penalized` | 10 / 25 | Penalized peers |

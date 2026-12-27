@@ -59,6 +59,8 @@ struct PeerEntry {
 
 pub struct PeerRateLimiter {
     peers: DashMap<PeerId, PeerEntry>,
+    /// Registered nodes, on their own limit and without reputation.
+    members: DashMap<PeerId, (Arc<DirectRateLimiter>, Instant)>,
     config: RateLimitConfig,
 }
 
@@ -72,6 +74,7 @@ impl PeerRateLimiter {
     pub fn with_config(config: RateLimitConfig) -> Self {
         Self {
             peers: DashMap::new(),
+            members: DashMap::new(),
             config,
         }
     }
@@ -82,7 +85,10 @@ impl PeerRateLimiter {
             PeerReputation::Trusted => (self.config.burst_trusted, self.config.rate_trusted),
             PeerReputation::Penalized => (self.config.burst_penalized, self.config.rate_penalized),
         };
+        Self::limiter(burst, rate)
+    }
 
+    fn limiter(burst: u32, rate: u32) -> Arc<DirectRateLimiter> {
         // SAFETY: 1 is always non-zero.
         let one = NonZeroU32::MIN;
         let burst = NonZeroU32::new(burst).unwrap_or(one);
@@ -105,6 +111,22 @@ impl PeerRateLimiter {
                 violations: ViolationTracker::default(),
             }
         })
+    }
+
+    /// Limit for a packet from a registered node. Packets above it are refused one by one;
+    /// they never lower the limit and never count as violations, because a registered node
+    /// forwards the traffic of many users.
+    #[must_use]
+    pub fn check_member(&self, peer: &PeerId) -> RateLimitResult {
+        let mut entry = self.members.entry(*peer).or_insert_with(|| {
+            let limiter = Self::limiter(self.config.burst_member, self.config.rate_member);
+            (limiter, Instant::now())
+        });
+        entry.1 = Instant::now();
+        match entry.0.check() {
+            Ok(()) => RateLimitResult::Allowed,
+            Err(_) => RateLimitResult::Denied,
+        }
     }
 
     pub fn check(&self, peer: &PeerId) -> RateLimitResult {
@@ -177,6 +199,7 @@ impl PeerRateLimiter {
 
     pub fn remove_peer(&self, peer: &PeerId) {
         self.peers.remove(peer);
+        self.members.remove(peer);
     }
 
     /// Drops limiter state for peers idle for `inactive_peer_ttl_secs`. Peers
@@ -193,6 +216,8 @@ impl PeerRateLimiter {
             }
             keep
         });
+        self.members
+            .retain(|_, (_, last_active)| last_active.elapsed() < max_idle);
     }
 
     #[must_use]
@@ -283,6 +308,27 @@ mod tests {
             limiter.get_reputation(&peer),
             Some(PeerReputation::Penalized)
         );
+    }
+
+    #[test]
+    fn a_registered_node_keeps_its_limit_and_its_link() {
+        let limiter = PeerRateLimiter::with_config(RateLimitConfig {
+            burst_member: 5,
+            rate_member: 1,
+            ..Default::default()
+        });
+        let peer = test_peer();
+        for _ in 0..5 {
+            assert_eq!(limiter.check_member(&peer), RateLimitResult::Allowed);
+        }
+        for _ in 0..100 {
+            assert_eq!(limiter.check_member(&peer), RateLimitResult::Denied);
+        }
+        assert!(!limiter.should_disconnect(&peer));
+        assert_eq!(limiter.get_violation_count(&peer), 0);
+        assert_eq!(limiter.get_reputation(&peer), None, "no reputation kept");
+        limiter.remove_peer(&peer);
+        assert_eq!(limiter.check_member(&peer), RateLimitResult::Allowed);
     }
 
     #[test]

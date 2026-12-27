@@ -589,7 +589,13 @@ impl P2PService {
                             debug!(peer = %peer, "Dropping packet from peer outside the registry");
                             return;
                         }
-                        match self.rate_limiter.check(&peer) {
+                        let member = self.admission.is_member(&peer);
+                        let limit = if member {
+                            self.rate_limiter.check_member(&peer)
+                        } else {
+                            self.rate_limiter.check(&peer)
+                        };
+                        match limit {
                             RateLimitResult::Allowed => {
                                 let reply_handle = parse_legacy_handle(&packet.id);
                                 let local_id = match self.wire_ids {
@@ -647,8 +653,12 @@ impl P2PService {
                                         "denied".to_string(),
                                     )])
                                     .inc();
-                                warn!(peer = %peer, "Rate limit exceeded, dropping packet");
-                                if self.rate_limiter.should_disconnect(&peer) {
+                                if member {
+                                    debug!(peer = %peer, "Registered node over its packet limit, dropping packet");
+                                } else {
+                                    warn!(peer = %peer, "Rate limit exceeded, dropping packet");
+                                }
+                                if !member && self.rate_limiter.should_disconnect(&peer) {
                                     self.metrics.p2p_rate_limit_disconnects_total.inc();
                                     if let Some(addr) = self.peer_addresses.get(&peer) {
                                         if self.admission.may_ban(&addr) {

@@ -73,6 +73,8 @@ ping_interval_secs = 15
 idle_connection_timeout_secs = 3600
 
 [network.rate_limit]
+burst_member = 1000
+rate_member = 1000
 burst_unknown = 50
 rate_unknown = 100
 burst_trusted = 100
