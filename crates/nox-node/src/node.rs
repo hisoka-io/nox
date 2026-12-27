@@ -373,13 +373,13 @@ impl NoxNode {
         };
         let replay_db = {
             let bloom_path = std::path::Path::new(&config.db_path).join("bloom.bin");
-            let filter = crate::infra::persistence::rotational_bloom::RotationalBloomFilter::new(
-                config.relayer.bloom_capacity,
-                0.000_001, // each wrong hit drops a new packet, and a round trip passes many filters
-                std::time::Duration::from_secs(config.relayer.replay_window),
-            )
-            .with_file_persistence(&bloom_path)
-            .with_metrics(metrics_service.clone());
+            let filter =
+                crate::infra::persistence::rotational_bloom::RotationalBloomFilter::for_node(
+                    config.relayer.bloom_capacity,
+                    std::time::Duration::from_secs(config.relayer.replay_window),
+                )
+                .with_file_persistence(&bloom_path)
+                .with_metrics(metrics_service.clone());
 
             if let Err(e) = filter.restore_from_file().await {
                 error!(

@@ -125,6 +125,16 @@ impl RotationalBloomFilter {
         }
     }
 
+    /// The filter of a node with `relayer.bloom_capacity = capacity`.
+    ///
+    /// Each wrong hit drops a new packet, and a round trip passes many filters, so the rate is one
+    /// in a million. At that rate half the packets need the file size that earlier versions use
+    /// for all of them, so either version reads the file of the other.
+    #[must_use]
+    pub fn for_node(capacity: usize, rotation_interval: Duration) -> Self {
+        Self::new(capacity.div_ceil(2), 0.000_001, rotation_interval)
+    }
+
     /// Reports rotations and the fill ratio of the active filter.
     #[must_use]
     pub fn with_metrics(mut self, metrics: MetricsService) -> Self {
@@ -744,6 +754,30 @@ mod tests {
         assert!(filter.persist_now().await.unwrap());
         assert!(restored_sees(&path, b"seen_before_restart").await);
         assert!(!restored_sees(&path, b"never_seen").await);
+    }
+
+    /// Earlier versions keep `bloom_capacity` packets at one wrong hit in a thousand. Either
+    /// version reads the file of the other.
+    #[tokio::test]
+    async fn the_file_of_an_earlier_version_is_read_and_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bloom.bin");
+        for capacity in [1_000_usize, 100_000, 2_000_000] {
+            let hour = Duration::from_hours(1);
+            let earlier =
+                || RotationalBloomFilter::new(capacity, 0.001, hour).with_file_persistence(&path);
+            let now =
+                || RotationalBloomFilter::for_node(capacity, hour).with_file_persistence(&path);
+            for (writer, reader) in [(earlier(), now()), (now(), earlier())] {
+                writer.check_and_tag(b"seen", 0).await.unwrap();
+                writer.persist_now().await.unwrap();
+                reader.restore_from_file().await.unwrap();
+                assert!(
+                    reader.check_and_tag(b"seen", 0).await.unwrap(),
+                    "{capacity}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
