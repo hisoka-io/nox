@@ -137,6 +137,32 @@ pub enum NoxEvent {
     },
 }
 
+impl NoxEvent {
+    /// Name of the event without its content, which may belong to a user.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::NodeStarted { .. } => "NodeStarted",
+            Self::PacketReceived { .. } => "PacketReceived",
+            Self::SendPacket { .. } => "SendPacket",
+            Self::PayloadDecrypted { .. } => "PayloadDecrypted",
+            Self::PeerConnected { .. } => "PeerConnected",
+            Self::PeerDisconnected { .. } => "PeerDisconnected",
+            Self::RelayerRegistered { .. } => "RelayerRegistered",
+            Self::RelayerRemoved { .. } => "RelayerRemoved",
+            Self::RelayerKeyRotated { .. } => "RelayerKeyRotated",
+            Self::RelayerRoleUpdated { .. } => "RelayerRoleUpdated",
+            Self::RelayerUrlUpdated { .. } => "RelayerUrlUpdated",
+            Self::RelayerSlashed { .. } => "RelayerSlashed",
+            Self::RegistryPaused { .. } => "RegistryPaused",
+            Self::RegistryUnpaused { .. } => "RegistryUnpaused",
+            Self::PacketProcessed { .. } => "PacketProcessed",
+            Self::HopTimingsRecorded { .. } => "HopTimingsRecorded",
+            Self::RelayerProfileSynced { .. } => "RelayerProfileSynced",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

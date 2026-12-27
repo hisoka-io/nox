@@ -28,7 +28,7 @@ impl IEventPublisher for TokioEventBus {
         match self.sender.send(event) {
             Ok(count) => Ok(count),
             Err(e) => {
-                warn!("Event dropped -- no subscribers: {:?}", e.0);
+                warn!("Event dropped -- no subscribers: {}", e.0.name());
                 Ok(0)
             }
         }
@@ -50,6 +50,44 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An event nobody listens to is logged by name, without its content.
+    #[test]
+    fn a_dropped_event_is_logged_without_its_content() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let _ = TokioEventBus::new(2).publish(NoxEvent::PayloadDecrypted {
+                packet_id: "marked-id".into(),
+                payload: vec![77; 3],
+                reply_handle: None,
+                delivery: None,
+            });
+        });
+        let text = String::from_utf8(log.0.lock().clone()).unwrap();
+        assert!(text.contains("PayloadDecrypted"), "{text}");
+        assert!(
+            !text.contains("marked-id") && !text.contains("77"),
+            "{text}"
+        );
+    }
 
     #[tokio::test]
     async fn test_lagging_receiver() {
