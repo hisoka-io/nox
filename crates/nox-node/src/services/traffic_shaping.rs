@@ -532,31 +532,17 @@ impl TrafficShapingService {
 
         let mut rng = rand::rngs::OsRng;
 
-        let node1 = l0
-            .choose(&mut rng)
+        // The same choice as a client's: relays first, an exit last, and never this node itself.
+        let me = self
+            .topology
+            .local_member()
+            .map(|me| me.address.to_lowercase())
+            .unwrap_or_default();
+        let node1 = cover_hop(&l0, &me, &[], true, &mut rng)
             .ok_or_else(|| anyhow::anyhow!("No Entry (layer 0) nodes"))?;
-
-        let l1_filtered: Vec<_> = l1
-            .iter()
-            .filter(|n| n.address.to_lowercase() != node1.address.to_lowercase())
-            .collect();
-        let node2 = l1_filtered
-            .choose(&mut rng)
-            .copied()
-            .or_else(|| l1.choose(&mut rng))
+        let node2 = cover_hop(&l1, &me, &[node1], true, &mut rng)
             .ok_or_else(|| anyhow::anyhow!("No Mix (layer 1) nodes"))?;
-
-        let l2_filtered: Vec<_> = l2
-            .iter()
-            .filter(|n| {
-                let addr = n.address.to_lowercase();
-                addr != node1.address.to_lowercase() && addr != node2.address.to_lowercase()
-            })
-            .collect();
-        let node3 = l2_filtered
-            .choose(&mut rng)
-            .copied()
-            .or_else(|| l2.choose(&mut rng))
+        let node3 = cover_hop(&l2, &me, &[node1, node2], false, &mut rng)
             .ok_or_else(|| anyhow::anyhow!("No Exit (layer 2) nodes"))?;
 
         let hop1 = PathHop {
@@ -595,6 +581,37 @@ impl TrafficShapingService {
 
         Ok((hop1, packet))
     }
+}
+
+/// Picks one hop of a cover route: not `me`, not a node already on the route, and a relay if
+/// `relay_first` and one is left. Networks too small for that repeat a node.
+fn cover_hop<'a>(
+    layer: &'a [RelayerNode],
+    me: &str,
+    route: &[&RelayerNode],
+    relay_first: bool,
+    rng: &mut impl rand::Rng,
+) -> Option<&'a RelayerNode> {
+    let on_route = |node: &RelayerNode| {
+        route
+            .iter()
+            .any(|hop| hop.address.eq_ignore_ascii_case(&node.address))
+    };
+    let free: Vec<_> = layer.iter().filter(|node| !on_route(node)).collect();
+    let others: Vec<_> = free
+        .iter()
+        .copied()
+        .filter(|node| !node.address.eq_ignore_ascii_case(me))
+        .collect();
+    let relays: Vec<_> = others
+        .iter()
+        .copied()
+        .filter(|node| relay_first && node.role == 1)
+        .collect();
+    [relays, others, free, layer.iter().collect()]
+        .iter()
+        .find(|nodes| !nodes.is_empty())
+        .and_then(|nodes| nodes.choose(rng).copied())
 }
 
 impl Clone for TrafficShapingService {
@@ -754,6 +771,45 @@ mod tests {
             }
             other => panic!("expected heartbeat, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cover_routes_look_like_client_routes_and_leave_this_node_out() {
+        let node = |name: &str, role| RelayerNode {
+            address: name.to_string(),
+            sphinx_key: String::new(),
+            url: String::new(),
+            stake: String::new(),
+            last_seen: 0,
+            is_privileged: false,
+            layer: 0,
+            role,
+            ingress_url: None,
+            metadata_url: None,
+        };
+        let relay_layer = [
+            node("0xa", 1),
+            node("0xb", 1),
+            node("0xc", 1),
+            node("0xd", 2),
+            node("0xe", 2),
+        ];
+        let exit_layer = &relay_layer[3..];
+        let mut rng = rand::rngs::OsRng;
+        for _ in 0..200 {
+            // Sent by relay A: B and C are left for the first two hops.
+            let first = cover_hop(&relay_layer, "0xA", &[], true, &mut rng).unwrap();
+            let second = cover_hop(&relay_layer, "0xA", &[first], true, &mut rng).unwrap();
+            let mut names = [first.address.as_str(), second.address.as_str()];
+            names.sort_unstable();
+            assert_eq!(names, ["0xb", "0xc"]);
+            // Sent by exit D: E is left for the last hop.
+            let last = cover_hop(exit_layer, "0xD", &[first, second], false, &mut rng).unwrap();
+            assert_eq!(last.address, "0xe");
+        }
+        // Too small: a node may repeat, so cover goes on.
+        let only = &exit_layer[..1];
+        assert!(cover_hop(only, "0xD", &[&only[0]], false, &mut rng).is_some());
     }
 
     #[tokio::test]
