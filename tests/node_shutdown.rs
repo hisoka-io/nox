@@ -1,4 +1,4 @@
-//! A stopped node must leave at once, not after the 30 s limit for tasks that hang.
+//! Tests on a running `nox` process: a stop is quick, and settings reach the services.
 #![cfg(all(unix, feature = "dev-node"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -19,10 +19,17 @@ fn free_port() -> u16 {
     listener.local_addr().expect("address").port()
 }
 
-#[test]
-fn a_node_stops_soon_after_sigterm() {
+struct Started {
+    node: Node,
+    metrics_port: u16,
+    ingress_port: u16,
+    _dir: tempfile::TempDir,
+}
+
+/// Starts a relay with `more` at the end of its config, and waits for its API port.
+fn start(more: &str) -> Started {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (metrics_port, p2p_port) = (free_port(), free_port());
+    let (metrics_port, p2p_port, ingress_port) = (free_port(), free_port(), free_port());
     let config = dir.path().join("nox.toml");
     let text = format!(
         r#"
@@ -33,8 +40,10 @@ benchmark_mode = true
 p2p_port = {p2p_port}
 p2p_listen_addr = "127.0.0.1"
 metrics_port = {metrics_port}
+ingress_port = {ingress_port}
 db_path = "{dir}/db"
 p2p_identity_path = "{dir}/id.key"
+{more}
 "#,
         dir = dir.path().display()
     );
@@ -55,6 +64,41 @@ p2p_identity_path = "{dir}/id.key"
         assert!(started.elapsed() < Duration::from_secs(30), "not started");
         std::thread::sleep(Duration::from_millis(50));
     }
+    Started {
+        node,
+        metrics_port,
+        ingress_port,
+        _dir: dir,
+    }
+}
+
+/// With one place for hidden mode, the first client gets a steady stream and the second none.
+#[tokio::test]
+async fn the_limit_of_hidden_mode_clients_reaches_the_node() {
+    use futures::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let started = start("[ingress]\nmax_steady_clients = 1");
+    let metrics = format!("http://127.0.0.1:{}/metrics/json", started.metrics_port);
+    let metrics = reqwest::get(metrics).await.unwrap().text().await.unwrap();
+    assert!(metrics.contains("steady_replies"), "{metrics}");
+
+    let mut sockets = Vec::new();
+    for served in [true, false] {
+        let url = format!("ws://127.0.0.1:{}/api/v1/ws", started.ingress_port);
+        let (mut ws, _) = connect_async(url).await.expect("connect");
+        let ask = r#"{"type":"subscribe","steady_ms":250}"#;
+        ws.send(Message::Text(ask.into())).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        assert_eq!(first.is_ok(), served, "{first:?}");
+        sockets.push(ws);
+    }
+}
+
+#[test]
+fn a_node_stops_soon_after_sigterm() {
+    let started = start("");
+    let mut node = started.node;
     // The port opens before the signal handler is in place.
     std::thread::sleep(Duration::from_secs(2));
 

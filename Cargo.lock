@@ -5124,6 +5124,7 @@ dependencies = [
  "tikv-jemallocator",
  "tiny-keccak",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tracing",
  "tracing-appender",
