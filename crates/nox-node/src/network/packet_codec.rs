@@ -71,10 +71,28 @@ mod byte_string {
     }
 }
 
-#[derive(Clone, Default)]
+/// Largest request read from a peer. A Sphinx packet takes at most 65.5 KiB, in version 1.
+const MAX_REQUEST_BYTES: u64 = 72 * 1024;
+/// Largest answer read from a peer. The largest one is a topology snapshot.
+const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+#[derive(Clone)]
 pub struct PacketCodec {
     v1: CborCodec<SystemMessage, SystemMessage>,
     v2: CborCodec<MessageV2, MessageV2>,
+}
+
+impl Default for PacketCodec {
+    fn default() -> Self {
+        Self {
+            v1: CborCodec::default()
+                .set_request_size_maximum(MAX_REQUEST_BYTES)
+                .set_response_size_maximum(MAX_RESPONSE_BYTES),
+            v2: CborCodec::default()
+                .set_request_size_maximum(MAX_REQUEST_BYTES)
+                .set_response_size_maximum(MAX_RESPONSE_BYTES),
+        }
+    }
 }
 
 impl request_response::Codec for PacketCodec {
@@ -141,6 +159,38 @@ impl request_response::Codec for PacketCodec {
             self.v2.write_response(protocol, io, message.into()).await
         } else {
             self.v1.write_response(protocol, io, message).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::io::Cursor;
+    use nox_crypto::sphinx::packet::PACKET_SIZE;
+    use request_response::Codec;
+
+    async fn cross(protocol: StreamProtocol, bytes: usize) -> io::Result<SystemMessage> {
+        // The values that take the most room in version 1.
+        let message = SystemMessage::Packet(SphinxPacket {
+            id: "f".repeat(64),
+            data: vec![0xff; bytes],
+        });
+        let mut wire = Vec::new();
+        PacketCodec::default()
+            .write_request(&protocol, &mut wire, message)
+            .await?;
+        // A connection works on a copy of the codec.
+        let mut codec = PacketCodec::default().clone();
+        codec.read_request(&protocol, &mut Cursor::new(wire)).await
+    }
+
+    #[tokio::test]
+    async fn a_packet_crosses_and_an_oversized_message_does_not() {
+        for protocol in [PACKET_PROTOCOL_V1, PACKET_PROTOCOL_V2] {
+            let packet = cross(protocol.clone(), PACKET_SIZE).await.expect("packet");
+            assert!(matches!(packet, SystemMessage::Packet(p) if p.data.len() == PACKET_SIZE));
+            assert!(cross(protocol, 200 * 1024).await.is_err());
         }
     }
 }

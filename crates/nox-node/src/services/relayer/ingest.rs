@@ -2,6 +2,7 @@ use super::worker::PacketMeta;
 use crate::telemetry::metrics::MetricsService;
 use async_channel::Sender;
 use nox_core::{events::NoxEvent, traits::IEventSubscriber};
+use nox_crypto::sphinx::packet::PACKET_SIZE;
 use nox_crypto::sphinx::SphinxHeader;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -74,6 +75,15 @@ impl IngestStage {
     }
 
     async fn handle_packet(&self, meta: PacketMeta, data: Vec<u8>) {
+        // Every packet has the same size, so that none can be told apart by it.
+        if data.len() != PACKET_SIZE {
+            debug!(size = data.len(), "Packet dropped: wrong size");
+            self.metrics
+                .ingest_dropped_total
+                .get_or_create(&vec![("reason".to_string(), "size".to_string())])
+                .inc();
+            return;
+        }
         let (header, body) = match SphinxHeader::from_bytes(&data) {
             Ok(res) => res,
             Err(e) => {
@@ -109,6 +119,31 @@ impl IngestStage {
 mod tests {
     use super::*;
     use crate::infra::event_bus::TokioEventBus;
+
+    #[tokio::test]
+    async fn only_packets_of_the_exact_size_pass() {
+        let (worker_tx, worker_rx) = async_channel::bounded(16);
+        let subscriber: Arc<dyn IEventSubscriber> = Arc::new(TokioEventBus::new(64));
+        let ingest = IngestStage::new(subscriber, worker_tx, MetricsService::new());
+        let key = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::random_from_rng(
+            rand::thread_rng(),
+        ));
+        let hop = nox_crypto::PathHop {
+            public_key: key,
+            address: "/ip4/127.0.0.1/tcp/9000".into(),
+        };
+        let packet = nox_crypto::build_multi_hop_packet(&[hop], b"payload", 0).expect("packet");
+        for (extra, passed) in [(0, 1), (1, 0)] {
+            let mut data = packet.clone();
+            data.extend(vec![0; extra]);
+            ingest.handle_packet(PacketMeta::local("p"), data).await;
+            assert_eq!(worker_rx.len(), passed);
+            while worker_rx.try_recv().is_ok() {}
+        }
+        let short = packet[..PACKET_SIZE - 1].to_vec();
+        ingest.handle_packet(PacketMeta::local("p"), short).await;
+        assert!(worker_rx.is_empty());
+    }
 
     #[tokio::test]
     async fn test_ingest_stops_on_cancellation() {
