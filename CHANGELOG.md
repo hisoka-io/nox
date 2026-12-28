@@ -17,14 +17,15 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 - New P2P identity files get mode 0600. To match on an existing node, give the file to the user that the node runs as
   first (`10001:10001` in the container), then run `chmod 600` on it.
 - `relayer.mix_delay_ms` has to be between 1 and 10000 outside `benchmark_mode`, and each cover rate 0 or up to 50.
-- Hidden mode needs an entry node and exits on this release.
+- Hidden mode needs an entry node and all exits on this release.
 
 ### Added
 
 - nox-client: `MixnetClientConfig::v2_replies` and `min_surbs`, both off by default.
 - Hidden mode for clients (`MixnetClientConfig::traffic`, off by default): one packet in each direction per interval,
-  used or not. Entry nodes serve it as a steady stream (`ingress.max_steady_clients`), and exits start its requests
-  at a random moment within one interval (`HeldRequest`, `exit_workers.held_capacity`).
+  used or not. Entry nodes serve it as a steady stream (`ingress.max_steady_clients`, a quarter of them for one
+  address), and exits start its requests at a random moment within one interval (`HeldRequest`,
+  `exit_workers.held_capacity`).
 - nox-client: `CoverTrafficController::with_entry_node` sets the entry node that every cover route starts with.
 
 ### Changed
@@ -44,21 +45,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
   for 10 s and a DNS lookup may take 5 s. A request that gets no place in that time gets a busy answer.
 - An exit holds at most 128 MiB of web replies at once, beyond the first 256 KiB of each.
 - RPC replies that need more reply blocks than the request brought arrive in several rounds.
-- JSON-RPC reads carry address lists, topic lists, block numbers and every plain call field to the exit's provider. A
-  field the exit does not support, and a log range with one end, gets an error.
+- JSON-RPC reads carry address lists, topic lists, block numbers and the `to`, `data` and `value` of a call to the
+  exit's provider. `from`, the gas and fee fields, `nonce`, `chainId` and `type` stay at the exit, as in rc.16. A field
+  or a filled access list the exit does not support gets an error.
 - A reply that fits into one round carries one parity packet per four data packets and one more.
 - An entry node keeps up to 2000 format 2 replies. A neighbour at its share gives up its own oldest reply.
 - The reassembly buffer holds 1000 messages. When it is full, idle messages make room first, then the shortest.
 - Nodes accept packets of the exact size only, and messages of up to 72 KiB from each other.
-- WebSocket messages may have 512 KiB. A node holds 1024 WebSocket and event stream connections, 32 per client. It closes a
-  WebSocket whose client takes longer than 30 s to read a message.
+- WebSocket messages may have 512 KiB. A node holds 1024 WebSocket and event stream connections, 32 per client. When no
+  place is free, a new connection gets the one that has been idle longest. The node closes a WebSocket whose client
+  takes longer than 30 s to read a message.
+- The replay filter file is on disk before it takes the place of the old one.
 - A paid transaction gets a higher bid after 10 s while its quote holds. Afterwards an empty transfer takes its nonce,
   and new quotes pause while the oldest transaction waits.
 - A syntax error in the config file is reported with the file name and the place.
 - nox-client answers an exit that asks for more reply blocks, and counts those already on their way before it sends
   more.
 - nox-client asks its entry node for base64 replies. It opens a new WebSocket when the old one closes or stays
-  silent, and polls over HTTP in between.
+  silent, and polls over HTTP in between. The WebSocket of an `https` entry node runs over TLS.
 
 ## [0.4.0-rc.16] - 2026-12-11
 

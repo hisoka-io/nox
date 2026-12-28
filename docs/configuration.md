@@ -181,9 +181,9 @@ least 1. The 15 s proxy timeouts of the exit's RPC and broadcast services still 
 | `claim_wait_max_ms` | `20000` | Longest claim long-poll honoured; 0 answers claims at once |
 | `claim_wait_max_concurrent` | `256` | Claims that may long-poll at once |
 | `ws_max_subscriptions` | `65536` | Reply IDs one WebSocket connection may subscribe to; further IDs are ignored. One message may have 512 KiB, about 15,000 IDs |
-| `push_max_connections` | `1024` | WebSocket and event stream connections open at once; more get 503 and claim over HTTP |
+| `push_max_connections` | `1024` | WebSocket and event stream connections open at once. A new one gets the place of the longest idle; when all wait for replies it gets 503 |
 | `push_max_connections_per_client` | `32` | The same, from one client address |
-| `max_steady_clients` | `64` | Clients in hidden mode served at once, at about 88 KB/s each, used or not. 0 turns it off; at most 10000 |
+| `max_steady_clients` | `64` | Clients in hidden mode served at once, a quarter of them for one address, at about 88 KB/s each, used or not. 0 turns it off; at most 10000 |
 
 ### `[exit_workers]` (exit node)
 
