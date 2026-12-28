@@ -10,11 +10,11 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::Deserialize;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use super::response_buffer::ClaimedReply;
@@ -147,19 +147,49 @@ pub const DEFAULT_PUSH_MAX_CONNECTIONS: usize = 1_024;
 /// Default for `ingress.push_max_connections_per_client`.
 pub const DEFAULT_PUSH_MAX_CONNECTIONS_PER_CLIENT: usize = 32;
 
+/// Longest time a connection without a reply counts as waiting for one.
+const REPLY_WAIT: Duration = Duration::from_mins(1);
+
 /// WebSocket and event stream connections open at once, in all and per client address.
 #[derive(Debug)]
 pub struct PushSlots {
     total: usize,
     per_client: usize,
-    held: Mutex<HashMap<Option<IpAddr>, usize>>,
+    open: Mutex<OpenConnections>,
+}
+
+#[derive(Debug, Default)]
+struct OpenConnections {
+    next_key: u64,
+    by_key: HashMap<u64, OpenConnection>,
+}
+
+#[derive(Debug)]
+struct OpenConnection {
+    client: Option<IpAddr>,
+    /// Whether it has asked for replies that have not arrived.
+    waits: bool,
+    /// When it last asked for a reply or got one.
+    active_at: Instant,
+    /// Whether it has a steady stream.
+    steady: bool,
+    /// Cancelled when a newer connection gets the place.
+    replaced: CancellationToken,
+}
+
+impl OpenConnection {
+    fn is_idle(&self) -> bool {
+        !self.steady && (!self.waits || self.active_at.elapsed() > REPLY_WAIT)
+    }
 }
 
 /// One open connection in [`PushSlots`], given back when dropped.
 #[derive(Debug)]
 pub struct PushSlot {
     slots: Arc<PushSlots>,
+    key: u64,
     client: Option<IpAddr>,
+    replaced: CancellationToken,
 }
 
 impl PushSlots {
@@ -168,44 +198,104 @@ impl PushSlots {
         Arc::new(Self {
             total,
             per_client,
-            held: Mutex::new(HashMap::new()),
+            open: Mutex::default(),
         })
     }
 
-    /// A place for `client`, or `None` when it or the node has no more. A client without a known
-    /// address counts in the total only.
+    /// A place for `client`. When it or the node has no more, the longest idle connection gives
+    /// up its place, and without one the answer is `None`. A client without a known address counts
+    /// in the total only.
     #[must_use]
     pub fn take(self: &Arc<Self>, client: Option<IpAddr>) -> Option<PushSlot> {
-        let mut held = self.held.lock();
-        let of_client = held.get(&client).copied().unwrap_or(0);
-        if held.values().sum::<usize>() >= self.total
-            || (client.is_some() && of_client >= self.per_client)
-        {
-            return None;
+        let mut open = self.open.lock();
+        let is_client = |c: &OpenConnection| client.is_some() && c.client == client;
+        let of_client = open.by_key.values().filter(|c| is_client(c)).count();
+        let client_is_full = client.is_some() && of_client >= self.per_client;
+        if client_is_full || open.by_key.len() >= self.total {
+            let (_, longest_idle) = open
+                .by_key
+                .iter()
+                .filter(|(_, c)| c.is_idle() && (!client_is_full || is_client(c)))
+                .map(|(key, c)| (c.active_at, *key))
+                .min()?;
+            if let Some(connection) = open.by_key.remove(&longest_idle) {
+                connection.replaced.cancel();
+            }
         }
-        held.insert(client, of_client + 1);
+        let key = open.next_key;
+        open.next_key += 1;
+        let replaced = CancellationToken::new();
+        open.by_key.insert(
+            key,
+            OpenConnection {
+                client,
+                waits: true,
+                active_at: Instant::now(),
+                steady: false,
+                replaced: replaced.clone(),
+            },
+        );
         Some(PushSlot {
             slots: self.clone(),
+            key,
             client,
+            replaced,
         })
+    }
+}
+
+impl PushSlot {
+    /// Cancelled when a newer connection gets this place.
+    #[must_use]
+    pub fn replaced(&self) -> &CancellationToken {
+        &self.replaced
+    }
+
+    /// Notes that the connection asked for a reply or got one, and whether it waits for more.
+    pub fn active(&self, waits: bool) {
+        if let Some(connection) = self.slots.open.lock().by_key.get_mut(&self.key) {
+            connection.waits = waits;
+            connection.active_at = Instant::now();
+        }
+    }
+
+    /// One of the steady `places` for this connection, at most `per_client` for one address.
+    #[must_use]
+    pub fn steady_place(
+        &self,
+        places: &Arc<Semaphore>,
+        per_client: usize,
+    ) -> Option<OwnedSemaphorePermit> {
+        let mut open = self.slots.open.lock();
+        let of_client = open
+            .by_key
+            .values()
+            .filter(|c| c.steady && self.client.is_some() && c.client == self.client)
+            .count();
+        if of_client >= per_client {
+            return None;
+        }
+        let connection = open.by_key.get_mut(&self.key)?;
+        let place = places.clone().try_acquire_owned().ok()?;
+        connection.steady = true;
+        Some(place)
     }
 }
 
 impl Drop for PushSlot {
     fn drop(&mut self) {
-        let mut held = self.slots.held.lock();
-        if let Some(n) = held.get_mut(&self.client) {
-            *n -= 1;
-            if *n == 0 {
-                held.remove(&self.client);
-            }
-        }
+        self.slots.open.lock().by_key.remove(&self.key);
     }
 }
 
 /// Longest wait for one WebSocket message to leave. A client that reads so slowly loses the
 /// connection and claims over HTTP.
 pub const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Steady streams one address gets of `max`: a quarter, and at least one.
+fn steady_share(max: usize) -> usize {
+    max.div_ceil(4)
+}
 
 /// Long-poll limits shared by every claim.
 #[derive(Debug, Clone)]
@@ -222,6 +312,8 @@ pub struct ClaimSettings {
     pub stop: CancellationToken,
     /// One permit per steady stream (hidden mode clients).
     pub steady_places: Arc<Semaphore>,
+    /// Most steady streams one address gets.
+    pub steady_per_client: usize,
     /// Longest wait for one WebSocket message to leave.
     pub send_timeout: Duration,
 }
@@ -239,6 +331,7 @@ impl ClaimSettings {
             ),
             stop: CancellationToken::new(),
             steady_places: Arc::new(Semaphore::new(DEFAULT_MAX_STEADY_CLIENTS)),
+            steady_per_client: steady_share(DEFAULT_MAX_STEADY_CLIENTS),
             send_timeout: WS_SEND_TIMEOUT,
         }
     }
@@ -264,10 +357,11 @@ impl ClaimSettings {
         self
     }
 
-    /// Sets how many steady streams run at once.
+    /// Sets how many steady streams run at once. One address gets at most a quarter of them.
     #[must_use]
     pub fn with_max_steady_clients(mut self, max: usize) -> Self {
         self.steady_places = Arc::new(Semaphore::new(max));
+        self.steady_per_client = steady_share(max);
         self
     }
 

@@ -602,8 +602,7 @@ async fn ws_upgrade(
     ws.max_message_size(WS_MAX_MESSAGE_BYTES)
         .max_frame_size(WS_MAX_MESSAGE_BYTES)
         .on_upgrade(|socket| async move {
-            ws_handler(socket, state).await;
-            drop(slot);
+            ws_handler(socket, state, slot).await;
         })
 }
 
@@ -648,8 +647,9 @@ struct SteadyStream {
 }
 
 impl SteadyStream {
-    fn start(interval_ms: u64, state: &IngressState) -> Option<Self> {
-        let Ok(place) = state.claim.steady_places.clone().try_acquire_owned() else {
+    fn start(interval_ms: u64, state: &IngressState, slot: &PushSlot) -> Option<Self> {
+        let claim = &state.claim;
+        let Some(place) = slot.steady_place(&claim.steady_places, claim.steady_per_client) else {
             count_claim_event(state, "steady_refused", 1);
             return None;
         };
@@ -691,7 +691,8 @@ async fn send(socket: &mut WebSocket, message: Message, state: &IngressState) ->
     matches!(sent, Ok(Ok(())))
 }
 
-async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
+async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>, slot: PushSlot) {
+    slot.active(false);
     let mut subscribed: HashSet<SurbId> = HashSet::new();
     let mut steady: Option<SteadyStream> = None;
     // IDs whose replies may wait for the next tick of the steady stream.
@@ -718,7 +719,9 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                             base64 = ClaimEncoding::from_field(&encoding) == ClaimEncoding::Base64;
                         }
                         if steady.is_none() {
-                            steady = msg.steady_ms.and_then(|ms| SteadyStream::start(ms, &state));
+                            steady = msg
+                                .steady_ms
+                                .and_then(|ms| SteadyStream::start(ms, &state, &slot));
                         }
                         match msg.kind.as_str() {
                             "subscribe" => {
@@ -734,6 +737,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                                 }
                                 // Registered before the check below, so no reply is missed.
                                 waiter.add(&new);
+                                slot.active(true);
                                 new
                             }
                             "unsubscribe" => {
@@ -741,6 +745,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                                     ids.filter(|id| subscribed.remove(id)).collect();
                                 if !gone.is_empty() {
                                     waiter.remove(&gone);
+                                    slot.active(!subscribed.is_empty());
                                 }
                                 continue;
                             }
@@ -761,6 +766,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
             }
             () = &mut end => break,
             () = state.claim.stop.cancelled() => break,
+            () = slot.replaced().cancelled() => break,
             () = next_tick(&mut steady) => {
                 let mut replies = state.response_buffer.claim_at_most(&due, ClaimMode::Take, 1);
                 let reply = replies.pop();
@@ -792,6 +798,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                 subscribed.remove(&surb_id);
                 waiter.remove(&[surb_id]);
             }
+            slot.active(!subscribed.is_empty());
 
             let msg = if base64 {
                 let mut item = base64_item(&ClaimedReply {
@@ -842,7 +849,6 @@ async fn stream_responses(
     let buffer = state.response_buffer.clone();
 
     let stream = async_stream::stream! {
-        let _slot = slot;
         let stop = state.claim.stop.clone();
         let start = Instant::now();
         let timeout = Duration::from_mins(1);
@@ -850,7 +856,11 @@ async fn stream_responses(
         let waiter = buffer.waiter(&surb_ids);
         let mut remaining: Vec<SurbId> = surb_ids;
 
-        while !remaining.is_empty() && start.elapsed() < timeout && !stop.is_cancelled() {
+        while !remaining.is_empty()
+            && start.elapsed() < timeout
+            && !stop.is_cancelled()
+            && !slot.replaced().is_cancelled()
+        {
             let responses = buffer.claim_by_surb_ids(&remaining);
 
             for (id, data) in &responses {
@@ -1056,11 +1066,12 @@ mod tests {
     async fn steady_streams_beyond_the_limit_are_refused() {
         let mut state = Arc::into_inner(test_state(false)).unwrap();
         state.claim = state.claim.with_max_steady_clients(1);
-        let first = SteadyStream::start(500, &state);
+        let slot = || state.claim.push_slots.take(None).unwrap();
+        let first = SteadyStream::start(500, &state, &slot());
         assert!(first.is_some());
-        assert!(SteadyStream::start(500, &state).is_none());
+        assert!(SteadyStream::start(500, &state, &slot()).is_none());
         drop(first);
-        assert!(SteadyStream::start(500, &state).is_some());
+        assert!(SteadyStream::start(500, &state, &slot()).is_some());
     }
 
     /// A client that stops reading cannot keep its place: a send that does not finish ends the
@@ -1286,6 +1297,12 @@ mod tests {
             .expect("every client is released");
     }
 
+    fn push_limited(total: usize, per_client: usize) -> Arc<IngressState> {
+        let mut state = Arc::into_inner(test_state(false)).unwrap();
+        state.claim = state.claim.with_push_limits(total, per_client);
+        Arc::new(state)
+    }
+
     async fn until(what: &str, done: impl Fn() -> bool) {
         let wait = async {
             while !done() {
@@ -1322,20 +1339,88 @@ mod tests {
         assert_eq!(buffer.waiters_made(), made, "registered again");
     }
 
+    /// A node without a free place takes a new connection for one that waits for no reply.
     #[tokio::test]
-    async fn open_push_connections_are_limited() {
-        let state = Arc::new(IngressState {
-            event_publisher: Arc::new(MockPublisher { should_fail: false }),
-            response_buffer: Arc::new(ResponseBuffer::new()),
-            metrics: MetricsService::new(),
-            long_poll_timeout: Duration::from_secs(30),
-            min_pow_difficulty: 0,
-            claim: ClaimSettings::default().with_push_limits(2, 1),
-        });
+    async fn an_idle_connection_makes_room_for_a_new_one() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let state = push_limited(2, 2);
+        let buffer = state.response_buffer.clone();
         let addr = serve(state).await;
         let connect = || tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"));
-        let first = connect().await.expect("first");
-        let _second = connect().await.expect("second");
+        let (mut waiting, _) = connect().await.expect("first");
+        waiting.send(subscribe_to(&[SURB_A])).await.unwrap();
+        until("a subscription", || buffer.waiter_registrations() == 1).await;
+        let (mut idle, _) = connect().await.expect("second");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let (mut newest, _) = connect().await.expect("an idle connection makes room");
+        let closed = async { while let Some(Ok(_)) = idle.next().await {} };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("the idle connection is closed");
+        newest.send(subscribe_to(&[SURB_B])).await.unwrap();
+        until("both subscriptions", || buffer.waiter_registrations() == 2).await;
+        assert!(connect().await.is_err(), "both wait for a reply");
+
+        buffer.store_response(&format!("echo-1-{SURB_A}"), vec![7]);
+        let reply = tokio::time::timeout(Duration::from_secs(5), waiting.next()).await;
+        let Some(Ok(WsMessage::Text(text))) = reply.expect("a reply") else {
+            panic!("the waiting connection is closed");
+        };
+        assert!(text.contains(SURB_A), "{text}");
+    }
+
+    #[tokio::test]
+    async fn one_address_gets_a_share_of_the_steady_streams() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let mut state = Arc::into_inner(test_state(false)).unwrap();
+        state.claim = state.claim.with_max_steady_clients(8);
+        let places = state.claim.steady_places.clone();
+        let policy = IngressConfig {
+            client_ip_header: "x-real-ip".into(),
+            ..IngressConfig::default()
+        };
+        let app = IngressServer::router_with_policy(Arc::new(state), &policy)
+            .into_make_service_with_connect_info::<std::net::SocketAddr>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut open = Vec::new();
+        for (client, free) in [("203.0.113.1", 6), ("203.0.113.2", 4)] {
+            for _ in 0..4 {
+                let url = format!("ws://{addr}/api/v1/ws");
+                let mut request = url.into_client_request().unwrap();
+                let headers = request.headers_mut();
+                headers.insert("x-real-ip", client.parse().unwrap());
+                let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+                let steady = serde_json::json!({ "type": "subscribe", "steady_ms": 250 });
+                ws.send(WsMessage::Text(steady.to_string())).await.unwrap();
+                // The answer to a ping shows that the message before it was read.
+                ws.send(WsMessage::Ping(vec![1])).await.unwrap();
+                while !matches!(ws.next().await.unwrap(), Ok(WsMessage::Pong(_))) {}
+                open.push(ws);
+            }
+            assert_eq!(places.available_permits(), free, "{client}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_push_connections_are_limited() {
+        use futures::SinkExt;
+        let state = push_limited(2, 1);
+        let buffer = state.response_buffer.clone();
+        let addr = serve(state).await;
+        let connect = || tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"));
+        let (mut first, _) = connect().await.expect("first");
+        let (mut second, _) = connect().await.expect("second");
+        first.send(subscribe_to(&[SURB_A])).await.unwrap();
+        second.send(subscribe_to(&[SURB_B])).await.unwrap();
+        until("both wait", || buffer.waiter_registrations() == 2).await;
         assert!(connect().await.is_err(), "over the total");
         drop(first);
         tokio::time::timeout(Duration::from_secs(5), async {
