@@ -284,22 +284,27 @@ impl<'de> Deserialize<'de> for WsSurbId {
     }
 }
 
-/// Adds `ids` to a connection's subscriptions up to `cap` entries. Returns how
-/// many new IDs did not fit.
+/// Adds `ids` to a connection's subscriptions up to `cap` entries. Returns the new IDs, and how
+/// many did not fit.
 fn add_ws_subscriptions(
     subscribed: &mut HashSet<SurbId>,
     ids: impl IntoIterator<Item = SurbId>,
     cap: usize,
-) -> u64 {
+) -> (Vec<SurbId>, u64) {
+    let mut new = Vec::new();
     let mut rejected = 0;
     for id in ids {
-        if subscribed.len() < cap || subscribed.contains(&id) {
+        if subscribed.contains(&id) {
+            continue;
+        }
+        if subscribed.len() < cap {
             subscribed.insert(id);
+            new.push(id);
         } else {
             rejected += 1;
         }
     }
-    rejected
+    (new, rejected)
 }
 
 /// `POST /api/v1/responses/claim` -- Claim SURB responses by SURB ID.
@@ -689,6 +694,8 @@ async fn send(socket: &mut WebSocket, message: Message, state: &IngressState) ->
 async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
     let mut subscribed: HashSet<SurbId> = HashSet::new();
     let mut steady: Option<SteadyStream> = None;
+    // IDs whose replies may wait for the next tick of the steady stream.
+    let mut due: Vec<SurbId> = Vec::new();
     let mut base64 = false;
     // Wakes the connection when a reply is stored under one of its IDs.
     let mut waiter = state.response_buffer.waiter(&[]);
@@ -698,7 +705,8 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
     tokio::pin!(end);
 
     loop {
-        tokio::select! {
+        // The IDs to look for: new ones, and those whose replies have just been stored.
+        let ids: Vec<SurbId> = tokio::select! {
             msg_result = socket.recv() => {
                 match msg_result {
                     Some(Ok(Message::Text(text))) => {
@@ -715,18 +723,24 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                         match msg.kind.as_str() {
                             "subscribe" => {
                                 let cap = state.claim.ws_max_subscriptions;
-                                let rejected = add_ws_subscriptions(&mut subscribed, ids, cap);
+                                let (new, rejected) =
+                                    add_ws_subscriptions(&mut subscribed, ids, cap);
                                 if rejected > 0 {
                                     debug!(rejected, cap, "WebSocket subscription cap reached");
                                     count_claim_event(&state, "ws_subscribe_capped", rejected);
                                 }
+                                if new.is_empty() {
+                                    continue;
+                                }
                                 // Registered before the check below, so no reply is missed.
-                                let ids: Vec<SurbId> = subscribed.iter().copied().collect();
-                                waiter = state.response_buffer.waiter(&ids);
+                                waiter.add(&new);
+                                new
                             }
                             "unsubscribe" => {
-                                for id in ids {
-                                    subscribed.remove(&id);
+                                let gone: Vec<SurbId> =
+                                    ids.filter(|id| subscribed.remove(id)).collect();
+                                if !gone.is_empty() {
+                                    waiter.remove(&gone);
                                 }
                                 continue;
                             }
@@ -737,7 +751,7 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
                     Some(Ok(_)) => continue,
                 }
             }
-            () = waiter.notified(), if steady.is_none() => {}
+            arrived = waiter.arrived() => arrived,
             _ = ping.tick() => {
                 // Keeps the connection open through proxies.
                 if !send(&mut socket, Message::Ping(vec![]), &state).await {
@@ -748,33 +762,35 @@ async fn ws_handler(mut socket: WebSocket, state: Arc<IngressState>) {
             () = &mut end => break,
             () = state.claim.stop.cancelled() => break,
             () = next_tick(&mut steady) => {
-                let ids: Vec<SurbId> = subscribed.iter().copied().collect();
-                let mut replies = state.response_buffer.claim_at_most(&ids, ClaimMode::Take, 1);
+                let mut replies = state.response_buffer.claim_at_most(&due, ClaimMode::Take, 1);
                 let reply = replies.pop();
-                if let Some(id) = reply.as_ref().and_then(|r| surb_id_from_packet_id(&r.id)) {
-                    subscribed.remove(&id);
+                match reply.as_ref().and_then(|r| surb_id_from_packet_id(&r.id)) {
+                    Some(id) => {
+                        due.retain(|other| *other != id);
+                        subscribed.remove(&id);
+                        waiter.remove(&[id]);
+                    }
+                    None => due.clear(),
                 }
                 let message = steady_message(reply.as_ref());
                 if !send(&mut socket, Message::Text(message), &state).await {
                     return;
                 }
+                continue;
             }
-        }
+        };
         if steady.is_some() {
+            due.extend(ids);
             continue;
         }
 
-        if subscribed.is_empty() {
-            continue;
-        }
-
-        let ids_vec: Vec<SurbId> = subscribed.iter().copied().collect();
-        let responses = state.response_buffer.claim_by_surb_ids(&ids_vec);
+        let responses = state.response_buffer.claim_by_surb_ids(&ids);
 
         for (id, data) in responses {
             // Remove the consumed SURB ID from the subscription
             if let Some(surb_id) = surb_id_from_packet_id(&id) {
                 subscribed.remove(&surb_id);
+                waiter.remove(&[surb_id]);
             }
 
             let msg = if base64 {
@@ -1268,6 +1284,42 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), all)
             .await
             .expect("every client is released");
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        let wait = async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .expect(what);
+    }
+
+    fn subscribe_to(ids: &[&str]) -> tokio_tungstenite::tungstenite::Message {
+        let text = serde_json::json!({ "type": "subscribe", "surb_ids": ids }).to_string();
+        tokio_tungstenite::tungstenite::Message::Text(text)
+    }
+
+    #[tokio::test]
+    async fn a_repeated_subscription_registers_only_new_ids() {
+        use futures::SinkExt;
+        let state = test_state(false);
+        let buffer = state.response_buffer.clone();
+        let addr = serve(state).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/ws"))
+            .await
+            .unwrap();
+        ws.send(subscribe_to(&[SURB_A])).await.unwrap();
+        until("the first ID", || buffer.waiter_registrations() == 1).await;
+        let made = buffer.waiters_made();
+        for _ in 0..20 {
+            ws.send(subscribe_to(&[SURB_A])).await.unwrap();
+        }
+        ws.send(subscribe_to(&[SURB_A, SURB_B])).await.unwrap();
+        until("the second ID", || buffer.waiter_registrations() == 2).await;
+        assert_eq!(buffer.waiters_made(), made, "registered again");
     }
 
     #[tokio::test]
@@ -1842,11 +1894,12 @@ mod tests {
     fn test_ws_subscriptions_stop_at_the_cap() {
         let id = |n: u8| -> SurbId { [n; 16] };
         let mut subscribed = HashSet::new();
-        assert_eq!(add_ws_subscriptions(&mut subscribed, (0..3).map(id), 4), 0);
+        let mut add =
+            |ids: std::ops::Range<u8>| add_ws_subscriptions(&mut subscribed, ids.map(id), 4);
+        assert_eq!(add(0..3), ((0..3).map(id).collect(), 0));
         // Re-subscribing a known ID never counts against the cap.
-        assert_eq!(add_ws_subscriptions(&mut subscribed, (0..6).map(id), 4), 2);
-        assert_eq!(subscribed.len(), 4);
-        assert_eq!(add_ws_subscriptions(&mut subscribed, [id(0)], 4), 0);
+        assert_eq!(add(0..6), (vec![id(3)], 2));
+        assert_eq!(add(0..1), (vec![], 0));
         assert_eq!(subscribed.len(), 4);
     }
 

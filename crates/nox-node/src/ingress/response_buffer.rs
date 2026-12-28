@@ -17,7 +17,7 @@
 //! count against the same entry and byte caps and are evicted first.
 
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -211,7 +211,14 @@ impl AckedAhead {
 #[derive(Default)]
 struct Waiters {
     next_key: u64,
-    by_id: HashMap<SurbId, Vec<(u64, Arc<Notify>)>>,
+    by_id: HashMap<SurbId, Vec<(u64, Arc<Arrivals>)>>,
+}
+
+/// The IDs of a waiter whose replies have been stored since it last looked.
+#[derive(Default)]
+struct Arrivals {
+    notify: Notify,
+    ids: Mutex<Vec<SurbId>>,
 }
 
 /// A registration that is woken when a reply is stored under one of its IDs.
@@ -219,8 +226,8 @@ struct Waiters {
 pub struct ReplyWaiter {
     waiters: Arc<Mutex<Waiters>>,
     key: u64,
-    ids: Vec<SurbId>,
-    notify: Arc<Notify>,
+    ids: HashSet<SurbId>,
+    arrivals: Arc<Arrivals>,
 }
 
 impl ReplyWaiter {
@@ -228,14 +235,42 @@ impl ReplyWaiter {
     /// the registration or since the previous wake-up. A store that happens
     /// before this is awaited is not lost.
     pub async fn notified(&self) {
-        self.notify.notified().await;
+        self.arrived().await;
     }
-}
 
-impl Drop for ReplyWaiter {
-    fn drop(&mut self) {
+    /// Like [`ReplyWaiter::notified`], and returns the IDs of the stored replies.
+    pub async fn arrived(&self) -> Vec<SurbId> {
+        self.arrivals.notify.notified().await;
+        std::mem::take(&mut *self.arrivals.ids.lock())
+    }
+
+    /// Registers more IDs. IDs it already waits for stay as they are.
+    pub fn add(&mut self, ids: &[SurbId]) {
+        let new: Vec<SurbId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.ids.insert(*id))
+            .collect();
         let mut waiters = self.waiters.lock();
-        for id in &self.ids {
+        for id in new {
+            let list = waiters.by_id.entry(id).or_default();
+            list.push((self.key, Arc::clone(&self.arrivals)));
+        }
+    }
+
+    /// Unregisters IDs.
+    pub fn remove(&mut self, ids: &[SurbId]) {
+        let gone: Vec<SurbId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.ids.remove(id))
+            .collect();
+        self.unregister(gone.iter());
+    }
+
+    fn unregister<'a>(&self, ids: impl Iterator<Item = &'a SurbId>) {
+        let mut waiters = self.waiters.lock();
+        for id in ids {
             if let Some(list) = waiters.by_id.get_mut(id) {
                 list.retain(|(key, _)| *key != self.key);
                 if list.is_empty() {
@@ -243,6 +278,12 @@ impl Drop for ReplyWaiter {
                 }
             }
         }
+    }
+}
+
+impl Drop for ReplyWaiter {
+    fn drop(&mut self) {
+        self.unregister(self.ids.iter());
     }
 }
 
@@ -461,37 +502,35 @@ impl ResponseBuffer {
     /// [`ReplyWaiter::notified`]: a reply stored in between is not missed.
     #[must_use]
     pub fn waiter(&self, surb_ids: &[SurbId]) -> ReplyWaiter {
-        let notify = Arc::new(Notify::new());
-        let mut ids = surb_ids.to_vec();
-        ids.sort_unstable();
-        ids.dedup();
         let mut waiters = self.waiters.lock();
         let key = waiters.next_key;
         waiters.next_key = waiters.next_key.wrapping_add(1);
-        for id in &ids {
-            waiters
-                .by_id
-                .entry(*id)
-                .or_default()
-                .push((key, Arc::clone(&notify)));
-        }
         drop(waiters);
-        ReplyWaiter {
+        let mut waiter = ReplyWaiter {
             waiters: Arc::clone(&self.waiters),
             key,
-            ids,
-            notify,
-        }
+            ids: HashSet::new(),
+            arrivals: Arc::default(),
+        };
+        waiter.add(surb_ids);
+        waiter
     }
 
     /// Wakes the waiters registered for `id`.
     fn wake(&self, id: &SurbId) {
         let waiters = self.waiters.lock();
         if let Some(list) = waiters.by_id.get(id) {
-            for (_, notify) in list {
-                notify.notify_one();
+            for (_, arrivals) in list {
+                arrivals.ids.lock().push(*id);
+                arrivals.notify.notify_one();
             }
         }
+    }
+
+    /// Number of waiters made so far.
+    #[cfg(test)]
+    pub(crate) fn waiters_made(&self) -> u64 {
+        self.waiters.lock().next_key
     }
 
     /// Number of (waiter, ID) registrations, for tests and metrics.
