@@ -405,7 +405,7 @@ impl RpcHandler {
             // Held until this request is done.
             let _slot = match (&self.destination_slots, validated_url.host_str()) {
                 (Some(slots), Some(host)) => {
-                    let Some(slot) = slots.take(host, &[resolved_ip]) else {
+                    let Some(slot) = slots.take(host, &[resolved_ip]).await else {
                         self.metrics
                             .rpc_requests_total
                             .get_or_create(&vec![

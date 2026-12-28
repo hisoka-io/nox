@@ -334,7 +334,7 @@ session_queue = 8
 [exit_limits]
 destination_per_sec = 20
 destination_burst = 200
-destination_concurrency = 8       # HTTP and RPC requests in flight to one host; more get a "busy" answer
+destination_concurrency = 8       # HTTP and RPC requests in flight to one host; more wait in line for up to 10 s
 credential_per_min = 12
 credential_burst = 12
 max_tracked = 65536                  # per limit; refilled entries are dropped

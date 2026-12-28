@@ -1,6 +1,7 @@
 pub mod exit;
 pub mod exit_limits;
 pub mod handlers;
+pub mod lane_place;
 pub mod mixing;
 pub mod network_manager;
 pub mod profitability;

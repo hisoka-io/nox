@@ -11,6 +11,7 @@
 //! more new keys per refill time than the exit's lane and tunnel limits admit.
 
 use crate::config::ExitLimitsConfig;
+use crate::services::lane_place;
 use crate::telemetry::metrics::MetricsService;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tokio::sync::Notify;
 
 /// Longest time between two sweeps of refilled buckets.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(10);
@@ -245,19 +247,67 @@ impl KeyedRateLimiter {
     }
 }
 
+/// Longest wait of a request for a place at its destination.
+const MAX_TURN_WAIT: Duration = Duration::from_secs(10);
+/// Requests that may wait for each place of a destination: about as many as a host that answers
+/// within a second serves in that time.
+const WAITING_PER_PLACE: usize = 8;
+/// Requests that may wait for a place in all.
+const MAX_WAITING: usize = 128;
+
+/// Requests counted under the hash of a destination.
+#[derive(Default)]
+struct Counts(Mutex<HashMap<u64, usize>>);
+
+impl Counts {
+    /// Counts one more under every key, or none when one of them is at its limit.
+    fn add(&self, limits: &[(u64, usize)]) -> bool {
+        let mut counts = self.0.lock();
+        let full = |(key, limit): &(u64, usize)| counts.get(key).is_some_and(|n| n >= limit);
+        if limits.iter().any(full) {
+            return false;
+        }
+        for (key, _) in limits {
+            *counts.entry(*key).or_insert(0) += 1;
+        }
+        true
+    }
+
+    fn remove(&self, limits: &[(u64, usize)]) {
+        let mut counts = self.0.lock();
+        for (key, _) in limits {
+            if let Some(n) = counts.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    counts.remove(key);
+                }
+            }
+        }
+    }
+}
+
 /// Proxy requests in flight per destination, so one slow destination cannot hold every slot
 /// of an exit. A request counts for its host name and for every address it may connect to;
-/// an address may hold twice as many, because several hosts can share one.
+/// an address may hold twice as many, because several hosts can share one. Requests above that
+/// wait in line without a lane place.
 pub struct DestinationSlots {
     per_host: usize,
     hasher: RandomState,
-    held: Mutex<HashMap<u64, usize>>,
+    held: Counts,
+    waiting: Counts,
+    freed: Notify,
 }
 
 /// A place taken in [`DestinationSlots`], free again when dropped.
 pub struct DestinationSlot {
     slots: Arc<DestinationSlots>,
-    keys: Vec<u64>,
+    limits: Vec<(u64, usize)>,
+}
+
+/// A request in the line for a place.
+struct InLine<'a> {
+    slots: &'a DestinationSlots,
+    limits: [(u64, usize); 2],
 }
 
 impl DestinationSlots {
@@ -268,51 +318,76 @@ impl DestinationSlots {
             Arc::new(Self {
                 per_host,
                 hasher: RandomState::new(),
-                held: Mutex::new(HashMap::new()),
+                held: Counts::default(),
+                waiting: Counts::default(),
+                freed: Notify::new(),
             })
         })
     }
 
-    /// A place for a request to `host` at `ips`, or `None` when the host or one of its
-    /// addresses holds its share already.
-    #[must_use]
-    pub fn take(self: &Arc<Self>, host: &str, ips: &[IpAddr]) -> Option<DestinationSlot> {
+    /// The keys a request to `host` at `ips` counts under, the host first, and their limits.
+    fn limits(&self, host: &str, ips: &[IpAddr]) -> Vec<(u64, usize)> {
         let host = self.hasher.hash_one(destination_key(host));
-        let limits: Vec<(u64, usize)> = std::iter::once((host, self.per_host))
-            .chain(
-                ips.iter()
-                    .map(|ip| (self.hasher.hash_one(ip), self.per_host * 2)),
-            )
-            .collect();
-        let mut held = self.held.lock();
-        if limits
+        let addresses = ips
             .iter()
-            .any(|(key, limit)| held.get(key).is_some_and(|n| n >= limit))
-        {
-            return None;
-        }
-        let keys: Vec<u64> = limits.into_iter().map(|(key, _)| key).collect();
-        for key in &keys {
-            *held.entry(*key).or_insert(0) += 1;
-        }
-        Some(DestinationSlot {
+            .map(|ip| (self.hasher.hash_one(ip), self.per_host * 2));
+        std::iter::once((host, self.per_host))
+            .chain(addresses)
+            .collect()
+    }
+
+    fn try_take(self: &Arc<Self>, limits: &[(u64, usize)]) -> Option<DestinationSlot> {
+        self.held.add(limits).then(|| DestinationSlot {
             slots: self.clone(),
-            keys,
+            limits: limits.to_vec(),
         })
+    }
+
+    /// A place in the line for `host`, or `None` when too many wait.
+    fn join_line(&self, host: u64) -> Option<InLine<'_>> {
+        let limits = [
+            (host, self.per_host.saturating_mul(WAITING_PER_PLACE)),
+            (self.hasher.hash_one("all"), MAX_WAITING),
+        ];
+        self.waiting.add(&limits).then_some(InLine {
+            slots: self,
+            limits,
+        })
+    }
+
+    /// A place for a request to `host` at `ips`. While the host or one of its addresses holds its
+    /// share already, the request waits in line and lends its lane place to others. `None` when too
+    /// many wait, or no place gets free within [`MAX_TURN_WAIT`].
+    pub async fn take(self: &Arc<Self>, host: &str, ips: &[IpAddr]) -> Option<DestinationSlot> {
+        let limits = self.limits(host, ips);
+        if let Some(slot) = self.try_take(&limits) {
+            return Some(slot);
+        }
+        let _in_line = self.join_line(limits[0].0)?;
+        let turn = lane_place::lend(async {
+            loop {
+                // Made before the look, so a place freed in between wakes this request.
+                let freed = self.freed.notified();
+                if let Some(slot) = self.try_take(&limits) {
+                    return slot;
+                }
+                freed.await;
+            }
+        });
+        tokio::time::timeout(MAX_TURN_WAIT, turn).await.ok()?
     }
 }
 
 impl Drop for DestinationSlot {
     fn drop(&mut self) {
-        let mut held = self.slots.held.lock();
-        for key in &self.keys {
-            if let Some(n) = held.get_mut(key) {
-                *n -= 1;
-                if *n == 0 {
-                    held.remove(key);
-                }
-            }
-        }
+        self.slots.held.remove(&self.limits);
+        self.slots.freed.notify_waiters();
+    }
+}
+
+impl Drop for InLine<'_> {
+    fn drop(&mut self) {
+        self.slots.waiting.remove(&self.limits);
     }
 }
 
@@ -395,24 +470,71 @@ mod tests {
         assert!(limiter.check_at(b"rpc.example", "tunnel", later).is_err());
     }
 
+    const A: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 1));
+    const B: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 2));
+
     #[test]
     fn one_destination_holds_only_its_share_of_the_slots() {
         let slots = DestinationSlots::new(2).expect("limit is enabled");
-        let (a, b): (IpAddr, IpAddr) = (
-            "203.0.113.1".parse().expect("ip"),
-            "203.0.113.2".parse().expect("ip"),
-        );
-        let first = slots.take("one.example", &[a]).expect("free");
-        let _second = slots.take("ONE.example.", &[a]).expect("free");
-        assert!(slots.take("one.example", &[b]).is_none(), "host share");
+        let take = |host: &str, ips: &[IpAddr]| slots.try_take(&slots.limits(host, ips));
+        let first = take("one.example", &[A]).expect("free");
+        let _second = take("ONE.example.", &[A]).expect("free");
+        assert!(take("one.example", &[B]).is_none(), "host share");
         // Other names on the same address share the address's places.
-        let _third = slots.take("two.example", &[a]).expect("free");
-        let _fourth = slots.take("three.example", &[a, b]).expect("free");
-        assert!(slots.take("four.example", &[a]).is_none(), "address share");
-        assert!(slots.take("four.example", &[b]).is_some());
+        let _third = take("two.example", &[A]).expect("free");
+        let _fourth = take("three.example", &[A, B]).expect("free");
+        assert!(take("four.example", &[A]).is_none(), "address share");
+        assert!(take("four.example", &[B]).is_some());
         drop(first);
-        assert!(slots.take("four.example", &[a]).is_some());
+        assert!(take("four.example", &[A]).is_some());
         assert!(DestinationSlots::new(0).is_none());
+    }
+
+    /// A request above the share of its destination gets the next free place.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_for_a_place_at_its_destination() {
+        let slots = DestinationSlots::new(1).expect("limit is enabled");
+        let held = slots.take("one.example", &[A]).await.expect("free");
+        let next = {
+            let slots = slots.clone();
+            tokio::spawn(async move { slots.take("one.example", &[A]).await })
+        };
+        tokio::time::sleep(MAX_TURN_WAIT / 2).await;
+        assert!(!next.is_finished());
+        drop(held);
+        let next = next.await.expect("task").expect("the freed place");
+
+        // Nobody waits for ever.
+        let started = tokio::time::Instant::now();
+        assert!(slots.take("one.example", &[A]).await.is_none());
+        assert_eq!(started.elapsed(), MAX_TURN_WAIT);
+        drop(next);
+        assert!(slots.take("one.example", &[A]).await.is_some());
+        assert!(slots.waiting.0.lock().is_empty() && slots.held.0.lock().is_empty());
+    }
+
+    /// The line has an end: a request that finds it full is turned away at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_line_turns_requests_away_at_once() {
+        let slots = DestinationSlots::new(1).expect("limit is enabled");
+        let _held = slots.take("one.example", &[A]).await.expect("free");
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..WAITING_PER_PLACE {
+            let slots = slots.clone();
+            waiting.spawn(async move { slots.take("one.example", &[A]).await.is_some() });
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let started = tokio::time::Instant::now();
+        assert!(slots.take("one.example", &[A]).await.is_none());
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let other = slots.take("other.example", &[B]).await;
+        assert!(other.is_some(), "another host is free");
+
+        let all = slots.hasher.hash_one("all");
+        while slots.waiting.add(&[(all, MAX_WAITING)]) {}
+        let _other = slots.take("third.example", &[]).await.expect("free");
+        assert!(slots.take("third.example", &[]).await.is_none(), "all");
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]

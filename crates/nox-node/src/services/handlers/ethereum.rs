@@ -1122,6 +1122,7 @@ impl EthereumHandler {
                 (Some(slots), Some(host)) => Some(
                     slots
                         .take(host, &[resolved_ip])
+                        .await
                         .ok_or_else(|| ServiceError::ProcessingFailed(EXIT_BUSY.into()))?,
                 ),
                 _ => None,

@@ -1087,7 +1087,8 @@ pub struct ExitLimitsConfig {
     /// Requests to one destination host allowed in a burst above the sustained rate.
     pub destination_burst: u32,
     /// HTTP and RPC proxy requests in flight to one destination host at once; twice as many
-    /// to one address. More get a "busy" answer. 0 disables the limit.
+    /// to one address. More wait in line for up to 10 s, then get a "busy" answer. 0 disables
+    /// the limit.
     pub destination_concurrency: usize,
     /// Sustained paid quote requests per minute for one payment credential (payment adapter
     /// and payment id). 0 disables the per-credential limit.

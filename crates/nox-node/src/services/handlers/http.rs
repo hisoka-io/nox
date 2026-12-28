@@ -323,7 +323,7 @@ impl HttpHandler {
         // Held until this request is done.
         let _slot = match &self.destination_slots {
             None => None,
-            Some(slots) => match slots.take(host, &resolved_ips) {
+            Some(slots) => match slots.take(host, &resolved_ips).await {
                 Some(slot) => Some(slot),
                 None => return self.pack_busy(request_id, surbs),
             },

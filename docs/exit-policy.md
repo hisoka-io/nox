@@ -47,7 +47,7 @@ outside exits follow this policy.
 | Requests per destination host | 20 per second, bursts of 200, HTTP, tunnel opens and client-named RPC URLs together (`[exit_limits]`, node defaults) | Bounds what one host receives from an exit and keeps capacity for other hosts |
 | Tunnel lifetime | 600 s and 64 MiB per tunnel (node defaults) | Long transfers use fresh tunnels and fresh routes |
 | Work in flight | per class: paid 4, quotes 8, HTTP/RPC 32, broadcasts 8, tunnels 64 (node defaults) | Each class keeps moving when another is busy |
-| Requests in flight per destination | 8 HTTP or RPC requests to one host, 16 to one address (`[exit_limits]`, node defaults) | Keeps places free for other hosts |
+| Requests in flight per destination | 8 HTTP or RPC requests to one host, 16 to one address; more wait in line for up to 10 s (`[exit_limits]`, node defaults) | Keeps places free for other hosts |
 | Silent upstream | 10 s (`[http] silence_timeout_secs`) | Frees a place that brings no data |
 | Packet admission | proof of work on every packet (`min_pow_difficulty = 3`) and per-peer packet rates (`[network.rate_limit]`) | Floods cost the sender |
 | Paid quotes | outstanding quotes, pending sponsored gas and a rolling loss limit (`quote_*` keys) | Caps what an exit can spend on paid execution |

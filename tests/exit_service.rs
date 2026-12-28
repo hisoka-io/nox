@@ -602,10 +602,11 @@ async fn answered(
     .is_ok()
 }
 
-/// A silent host keeps its own share of the exit's places, and requests to it above that share
-/// are answered at once. Other hosts still get through.
+/// A silent host keeps its own share of the exit's places. Requests to it above that share wait
+/// without a place, so other hosts still get through.
 #[tokio::test]
 async fn a_silent_host_leaves_places_for_other_hosts() {
+    let share = nox_node::config::DEFAULT_EXIT_DESTINATION_CONCURRENCY;
     let (silent, server) = hanging_http_server_at("127.0.0.2").await;
     let listener = tokio::net::TcpListener::bind(("127.0.0.3", 0))
         .await
@@ -614,32 +615,87 @@ async fn a_silent_host_leaves_places_for_other_hosts() {
     let router = axum::Router::new().route("/", axum::routing::get(|| async { "here" }));
     let upstream_task = tokio::spawn(async move { axum::serve(listener, router).await });
     let (svc, bus, _metrics) = make_service_with_http(
-        Default::default(),
+        nox_node::config::ExitWorkerConfig {
+            proxy_concurrency: share + 1,
+            ..Default::default()
+        },
         HttpConfig {
             allow_private_ips: true,
             request_timeout_secs: 30,
+            silence_timeout_secs: 3,
             ..HttpConfig::default()
         },
-        nox_node::config::DEFAULT_EXIT_DESTINATION_CONCURRENCY,
+        share,
     );
     let cancel = tokio_util::sync::CancellationToken::new();
     let svc = svc.with_cancel_token(cancel.clone());
     tokio::spawn(async move { svc.run().await });
     tokio::time::sleep(Duration::from_millis(10)).await;
 
-    for _ in 0..32 {
+    for _ in 0..share + 2 {
         deliver(&bus, slow_http_request(&silent));
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
-    for url in [&silent, &upstream] {
+    for (url, within) in [(&upstream, 2), (&silent, 8)] {
         let mut rx = bus.subscribe();
         let surbs = make_surbs(2);
         deliver(&bus, http_request(url, surbs.clone()));
-        assert!(answered(&mut rx, &surbs, Duration::from_secs(2)).await);
+        assert!(answered(&mut rx, &surbs, Duration::from_secs(within)).await);
     }
     cancel.cancel();
     server.abort();
     upstream_task.abort();
+}
+
+/// A burst to one host is served in turn: every request reaches the host, and the host never has
+/// more than its share of them open.
+#[tokio::test]
+async fn a_burst_to_one_host_is_served_in_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const BURST: usize = 40;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("address"));
+    let (open, most, served) = <(Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>)>::default();
+    let seen = (open, most.clone(), served.clone());
+    let router = axum::Router::new().route(
+        "/",
+        axum::routing::get(move || {
+            let (open, most, served) = seen.clone();
+            async move {
+                most.fetch_max(open.fetch_add(1, SeqCst) + 1, SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                open.fetch_sub(1, SeqCst);
+                served.fetch_add(1, SeqCst);
+                "here"
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let share = nox_node::config::DEFAULT_EXIT_DESTINATION_CONCURRENCY;
+    let http = HttpConfig {
+        allow_private_ips: true,
+        ..HttpConfig::default()
+    };
+    let (svc, bus, _metrics) = make_service_with_http(Default::default(), http, share);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let svc = svc.with_cancel_token(cancel.clone());
+    tokio::spawn(async move { svc.run().await });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    for _ in 0..BURST {
+        deliver(&bus, slow_http_request(&url));
+    }
+    let all = tokio::time::timeout(Duration::from_secs(8), async {
+        while served.load(SeqCst) < BURST {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    assert!(all.await.is_ok(), "{} of {BURST}", served.load(SeqCst));
+    assert_eq!(most.load(SeqCst), share, "requests open at the host");
+    cancel.cancel();
+    server.abort();
 }
 
 /// An upstream that accepts a request and stays silent is given up after

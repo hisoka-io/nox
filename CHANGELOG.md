@@ -39,9 +39,9 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versio
 - A node stops as soon as its services have ended. It releases waiting clients and refuses new packets first, sends on
   those it has accepted, and closes its links last.
 - Registered nodes have a packet limit of their own, 1000 in a burst and 1000 a second, and their links stay open.
-- An exit gives one destination at most 8 proxy requests at a time and one address 16. Broadcasts have a lane of their
-  own. An upstream may stay silent for 10 s and a DNS lookup may take 5 s. Requests without a free place get a busy
-  answer.
+- An exit gives one destination at most 8 proxy requests at a time and one address 16. Further requests wait for up to
+  10 s and leave the places of other destinations free. Broadcasts have a lane of their own. An upstream may stay silent
+  for 10 s and a DNS lookup may take 5 s. A request that gets no place in that time gets a busy answer.
 - An exit holds at most 128 MiB of web replies at once, beyond the first 256 KiB of each.
 - RPC replies that need more reply blocks than the request brought arrive in several rounds.
 - JSON-RPC reads carry address lists, topic lists, block numbers and every plain call field to the exit's provider. A

@@ -261,7 +261,7 @@ tunnels, `QuoteCapacityExceeded` marked retryable on quotes).
 | Field | Default | Description |
 |---|---|---|
 | `destination_per_sec` / `destination_burst` | 20 / 200 | Token bucket per destination host. 0 disables it |
-| `destination_concurrency` | `8` | HTTP and RPC proxy requests in flight to one destination host, twice as many to one address. More get a "busy" answer. 0 disables it |
+| `destination_concurrency` | `8` | HTTP and RPC proxy requests in flight to one destination host, twice as many to one address. Up to eight times as many wait in line for a host, 128 in all, without taking a place from other hosts. A request that finds the line full, or no place within 10 s, gets a "busy" answer. 0 disables the limit |
 | `credential_per_min` / `credential_burst` | 12 / 12 | Token bucket per payment credential for paid quotes. 0 disables it |
 | `max_tracked` | `65536` | Keys held per limit. A key whose bucket has refilled is dropped (`nox_exit_rate_limit_tracked{scope}`); when the table is full of keys still refilling, a new key passes untracked and is counted in `nox_exit_rate_limit_untracked_total{scope}` |
 

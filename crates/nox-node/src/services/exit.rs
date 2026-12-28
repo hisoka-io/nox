@@ -7,6 +7,7 @@ use crate::services::handlers::http::{HttpHandler, EXIT_BUSY};
 use crate::services::handlers::rpc::RpcHandler;
 use crate::services::handlers::traffic::TrafficHandler;
 use crate::services::handlers::tunnel::TunnelHandler;
+use crate::services::lane_place;
 use crate::services::replenishment::{PendingResponses, ReplenishmentLimits, SurbStash};
 use crate::services::response_packer::ResponsePacker;
 use crate::telemetry::metrics::MetricsService;
@@ -1491,18 +1492,16 @@ async fn drive_lane<J, F, Fut>(
         let Some(job) = job else {
             break;
         };
-        let work = start(job);
-        tokio::spawn(async move {
-            work.await;
-            drop(permit);
-        });
+        tokio::spawn(lane_place::hold(permit, start(job)));
     }
-    // Every permit back means every started job has finished.
+    // Every permit back means every started job has finished or waits for its destination.
     if let Ok(all) = u32::try_from(concurrency) {
         if semaphore.acquire_many(all).await.is_err() {
             debug!("Exit lane semaphore closed while waiting for jobs in flight");
         }
     }
+    // Those that wait do not start any more.
+    semaphore.close();
 }
 
 /// Drops expired entries from both replenishment maps. Size caps are
