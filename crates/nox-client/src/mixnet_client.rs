@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
-use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMessage};
 use tracing::{debug, info, warn};
 
 /// When a client's packets leave.
@@ -218,6 +218,21 @@ impl Default for SocketTimes {
             longest_pause: Duration::from_mins(1),
         }
     }
+}
+
+/// Opens the WebSocket of an entry node, for a `wss` address over TLS with the web's usual roots.
+async fn open_socket(url: &str) -> Result<EntrySocket, WsError> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let roots: rustls::RootCertStore = webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect();
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| WsError::Tls(error.into()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let tls = tokio_tungstenite::Connector::Rustls(Arc::new(config));
+    let (socket, _) =
+        tokio_tungstenite::connect_async_tls_with_config(url, None, false, Some(tls)).await?;
+    Ok(socket)
 }
 
 /// Asks the entry node to push the replies to these SURBs, with their bytes as base64.
@@ -449,7 +464,7 @@ impl MixnetClient {
             // The client polls over HTTP whenever it has no WebSocket.
             let connect = async {
                 tokio::time::sleep(pause).await;
-                tokio::time::timeout(times.connect, tokio_tungstenite::connect_async(&url)).await
+                tokio::time::timeout(times.connect, Box::pin(open_socket(&url))).await
             };
             let Some(connected) = self
                 .run_poll_response_loop(&mut rx, &mut cleanup_interval, connect)
@@ -458,7 +473,7 @@ impl MixnetClient {
                 return;
             };
             let next_pause = match connected {
-                Ok(Ok((ws, _))) => {
+                Ok(Ok(ws)) => {
                     info!("WebSocket connected to {url}");
                     match self
                         .run_ws_response_loop(&mut rx, ws, &mut cleanup_interval)
@@ -2310,6 +2325,25 @@ mod tests {
             () = path.client.run_response_loop() => panic!("the response loop stopped"),
             result = tokio::time::timeout(Duration::from_secs(10), entry_node) => {
                 result.expect("the ID on a steady connection");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_https_entry_node_is_asked_for_a_tls_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut path, _sent) = hidden_client();
+        let (_tx, rx) = mpsc::channel(1);
+        *path.client.response_rx.write() = Some(rx);
+        path.client.entry_url = Some(format!("https://{}", listener.local_addr().unwrap()));
+        let first_byte = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            tokio::io::AsyncReadExt::read_u8(&mut stream).await
+        };
+        tokio::select! {
+            () = path.client.run_response_loop() => panic!("the response loop stopped"),
+            byte = tokio::time::timeout(Duration::from_secs(10), first_byte) => {
+                assert_eq!(byte.expect("a connection").ok(), Some(0x16), "a TLS handshake");
             }
         }
     }

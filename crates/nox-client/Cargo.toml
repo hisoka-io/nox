@@ -29,7 +29,9 @@ rayon = "1.10"
 parking_lot = "0.12"
 x25519-dalek = { version = "2.0.0", features = ["static_secrets", "serde"] }
 reqwest = { version = "0.12", features = ["json"] }
-tokio-tungstenite = "0.24"
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 futures-util = "0.3"
 
 [dev-dependencies]
