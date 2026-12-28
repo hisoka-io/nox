@@ -349,7 +349,11 @@ impl DestinationSlots {
             (host, self.per_host.saturating_mul(WAITING_PER_PLACE)),
             (self.hasher.hash_one("all"), MAX_WAITING),
         ];
-        self.waiting.add(&limits).then_some(InLine {
+        // The guard counts down when dropped, so it is made only after the count went up.
+        if !self.waiting.add(&limits) {
+            return None;
+        }
+        Some(InLine {
             slots: self,
             limits,
         })
@@ -525,7 +529,9 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
         let started = tokio::time::Instant::now();
-        assert!(slots.take("one.example", &[A]).await.is_none());
+        for _ in 0..3 {
+            assert!(slots.take("one.example", &[A]).await.is_none());
+        }
         assert_eq!(started.elapsed(), Duration::ZERO);
         let other = slots.take("other.example", &[B]).await;
         assert!(other.is_some(), "another host is free");
