@@ -13,7 +13,9 @@ use nox_core::{
     TopologySnapshot,
 };
 use nox_node::blockchain::executor::build_http1_provider;
-use nox_node::config::{ChainDataFeeMode, NodeRole, NoxConfig, PaymentAdapterConfig, TokenConfig};
+use nox_node::config::{
+    ChainDataFeeMode, NodeRole, NoxConfig, PaymentAdapterConfig, TokenConfig, MIX_DELAY_RANGE_MS,
+};
 use nox_sim::process_mesh::{find_nox_binary, spawn_nox_process, wait_for_health, NoxProcess};
 use rand::rngs::OsRng;
 use serde::Serialize;
@@ -440,6 +442,52 @@ async fn start_fixture_api(
     Ok((task, state))
 }
 
+/// The settings that every node of one role shares.
+fn node_settings(cli: &Cli, oracle_url: &str, role: u8) -> NoxConfig {
+    let mut config = NoxConfig::default();
+    config.benchmark_mode = false;
+    config.node_role = if role == 2 {
+        NodeRole::Exit
+    } else {
+        NodeRole::Relay
+    };
+    config.eth_rpc_url = cli.rpc_url.clone();
+    config.chain_id = cli.chain_id;
+    config.registry_contract_address = cli.registry_address.clone();
+    config.nox_reward_pool_address = cli.reward_pool_address.clone();
+    config.nox_entry_point_address = cli.entry_point_address.clone();
+    config.oracle_url = oracle_url.to_string();
+    config.native_asset_price_id = cli.native_asset_price_id.clone();
+    config.native_asset_decimals = 18;
+    config.chain_data_fee_mode = ChainDataFeeMode::RpcGasEstimateIncludesDataFee;
+    config.min_pow_difficulty = 0;
+    // The shortest delay a node accepts, since these nodes run without benchmark_mode.
+    config.relayer.mix_delay_ms = *MIX_DELAY_RANGE_MS.start();
+    config.relayer.cover_traffic_rate = 0.0;
+    config.relayer.drop_traffic_rate = 0.0;
+    if role == 2 {
+        config.quote_ttl_secs = 30;
+        config.quote_network_fee_bps = 500;
+        config.quote_maximum_transaction_gas = PAID_MESH_MAXIMUM_TRANSACTION_GAS;
+        config.quote_max_outstanding = PAID_MESH_MAXIMUM_OUTSTANDING_QUOTES;
+        config.quote_max_pending_sponsored_gas = PAID_MESH_MAXIMUM_PENDING_GAS;
+        config.quote_rolling_loss_limit_native = "100000000000000000".to_string();
+        config.quote_rolling_loss_window_secs = 3_600;
+        config.payment_adapters = vec![PaymentAdapterConfig {
+            address: cli.payment_adapter_address.clone(),
+            fee_assets: vec![cli.fee_asset_address.clone()],
+            maximum_payment_gas: 4_000_000,
+        }];
+        config.tokens = vec![TokenConfig {
+            address: cli.fee_asset_address.clone(),
+            symbol: "MESH-FEE".to_string(),
+            decimals: cli.fee_asset_decimals,
+            price_id: cli.fee_asset_price_id.clone(),
+        }];
+    }
+    config
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn generate_and_spawn_node(
     cli: &Cli,
@@ -468,23 +516,8 @@ async fn generate_and_spawn_node(
     let node_dir = cli.data_dir.join(format!("node_{index}"));
     std::fs::create_dir_all(&node_dir)?;
     let config_path = node_dir.join("config.toml");
-    let mut config = NoxConfig::default();
-    config.benchmark_mode = false;
-    config.node_role = if role == 2 {
-        NodeRole::Exit
-    } else {
-        NodeRole::Relay
-    };
-    config.eth_rpc_url = cli.rpc_url.clone();
-    config.chain_id = cli.chain_id;
+    let mut config = node_settings(cli, oracle_url, role);
     config.chain_start_block = chain_start_block;
-    config.registry_contract_address = cli.registry_address.clone();
-    config.nox_reward_pool_address = cli.reward_pool_address.clone();
-    config.nox_entry_point_address = cli.entry_point_address.clone();
-    config.oracle_url = oracle_url.to_string();
-    config.native_asset_price_id = cli.native_asset_price_id.clone();
-    config.native_asset_decimals = 18;
-    config.chain_data_fee_mode = ChainDataFeeMode::RpcGasEstimateIncludesDataFee;
     config.p2p_port = p2p_port;
     config.p2p_listen_addr = "127.0.0.1".to_string();
     config.metrics_port = metrics_port;
@@ -495,30 +528,6 @@ async fn generate_and_spawn_node(
     config.routing_private_key = hex::encode(routing_secret.to_bytes());
     config.p2p_private_key = hex::encode(&p2p_secret[..32]);
     config.eth_wallet_private_key = eth_private_key.to_string();
-    config.min_pow_difficulty = 0;
-    config.relayer.mix_delay_ms = 0.0;
-    config.relayer.cover_traffic_rate = 0.0;
-    config.relayer.drop_traffic_rate = 0.0;
-    if role == 2 {
-        config.quote_ttl_secs = 30;
-        config.quote_network_fee_bps = 500;
-        config.quote_maximum_transaction_gas = PAID_MESH_MAXIMUM_TRANSACTION_GAS;
-        config.quote_max_outstanding = PAID_MESH_MAXIMUM_OUTSTANDING_QUOTES;
-        config.quote_max_pending_sponsored_gas = PAID_MESH_MAXIMUM_PENDING_GAS;
-        config.quote_rolling_loss_limit_native = "100000000000000000".to_string();
-        config.quote_rolling_loss_window_secs = 3_600;
-        config.payment_adapters = vec![PaymentAdapterConfig {
-            address: cli.payment_adapter_address.clone(),
-            fee_assets: vec![cli.fee_asset_address.clone()],
-            maximum_payment_gas: 4_000_000,
-        }];
-        config.tokens = vec![TokenConfig {
-            address: cli.fee_asset_address.clone(),
-            symbol: "MESH-FEE".to_string(),
-            decimals: cli.fee_asset_decimals,
-            price_id: cli.fee_asset_price_id.clone(),
-        }];
-    }
     config.validate().map_err(|errors| {
         anyhow::anyhow!(
             "paid mesh node {index} config invalid: {}",
@@ -872,5 +881,33 @@ mod tests {
         let port = listener.local_addr().expect("occupied address").port();
         let error = ensure_ports_available(port, 0).unwrap_err().to_string();
         assert!(error.contains(&format!("paid mesh port {port} is already occupied")));
+    }
+
+    /// Nodes check their settings at the start, so the mesh has to pass that check.
+    #[test]
+    fn a_node_accepts_the_settings_of_the_mesh() {
+        let address = "0x0000000000000000000000000000000000000001";
+        let cli = Cli::parse_from([
+            "nox_paid_mesh_server",
+            "--data-dir=mesh",
+            "--rpc-url=http://127.0.0.1:8545",
+            "--chain-id=31337",
+            &format!("--registry-address={address}"),
+            &format!("--entry-point-address={address}"),
+            &format!("--payment-adapter-address={address}"),
+            &format!("--reward-pool-address={address}"),
+            &format!("--fee-asset-address={address}"),
+            "--fee-asset-price-id=usd-coin",
+            "--native-asset-price-id=ethereum",
+            "--native-price-e8=200000000000",
+            "--fee-asset-price-e8=100000000",
+        ]);
+        for role in [1, 2] {
+            let mut config = node_settings(&cli, "http://127.0.0.1:16100", role);
+            config.routing_private_key = "11".repeat(32);
+            config.p2p_private_key = "22".repeat(32);
+            config.eth_wallet_private_key = "33".repeat(32);
+            assert_eq!(config.validate(), Ok(()), "role {role}");
+        }
     }
 }
