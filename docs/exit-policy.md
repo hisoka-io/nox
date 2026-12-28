@@ -30,7 +30,8 @@ outside exits follow this policy.
 - **Other schemes and ports.** HTTP requests use `http` or `https`. Tunnels connect to the ports in
   `tunnel.allowed_ports` (`[443]` in the template), and reach hosts by DNS name only.
 - **Write methods on the exit's own RPC.** Calls to the exit's provider are limited to a read-only method list;
-  `eth_getLogs` ranges are bounded to 2,000 blocks.
+  `eth_getLogs` ranges with both ends are bounded to 2,000 blocks. For `eth_call` and `eth_estimateGas` the provider
+  gets `to`, `data`, `value` and the block, and no sender.
 - **Domains outside an allowlist, when one is set.** An operator may set `[http] allowed_domains`; tunnels apply
   it to the TLS server name. The Hisoka exits leave it unset.
 

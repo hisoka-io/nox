@@ -726,15 +726,11 @@ impl RpcHandler {
                     ));
                 }
             } else {
-                // At least one bound is non-numeric (e.g., "latest", "earliest", or missing).
-                // Reject to prevent unbounded queries unless both are absent (the latest block
-                // alone).
+                // At least one bound is non-numeric (e.g., "latest", "earliest") or missing.
+                // A tag is refused. For a missing bound the provider's own limits hold.
                 let has_from = filter_obj.get("fromBlock").is_some();
                 let has_to = filter_obj.get("toBlock").is_some();
-                if has_from != has_to
-                    || (has_from && from_num.is_none())
-                    || (has_to && to_num.is_none())
-                {
+                if (has_from && from_num.is_none()) || (has_to && to_num.is_none()) {
                     return Err(format!(
                         "eth_getLogs requires numeric fromBlock/toBlock for range validation (max {MAX_LOG_BLOCK_RANGE} blocks)"
                     ));
@@ -1009,10 +1005,20 @@ fn refuse_unknown_fields(
     }
 }
 
-/// Refuses parameters past the first `known`, such as state overrides.
+/// Whether a value is `null`, `[]` or `{}`.
+fn is_empty(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(items) => items.is_empty(),
+        serde_json::Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    }
+}
+
+/// Refuses parameters past the first `known`, such as state overrides, unless they are empty.
 fn refuse_extra_params(params: &[serde_json::Value], known: usize) -> Result<(), String> {
     match params.get(known..) {
-        Some(extra) if extra.iter().any(|param| !param.is_null()) => Err(format!(
+        Some(extra) if !extra.iter().all(is_empty) => Err(format!(
             "this exit supports the first {known} parameters of the call"
         )),
         _ => Ok(()),
@@ -1024,12 +1030,17 @@ fn block_param(value: Option<&serde_json::Value>) -> Result<String, String> {
     match value {
         None | Some(serde_json::Value::Null) => Ok("latest".into()),
         Some(serde_json::Value::String(block)) => parse_block_number(block),
-        Some(_) => Err("this exit supports blocks by tag or number".into()),
+        Some(block) => block
+            .as_u64()
+            .map(block_quantity)
+            .ok_or_else(|| "this exit supports blocks by tag or number".into()),
     }
 }
 
-/// Numeric fields of a call that go upstream as they are.
-const CALL_QUANTITIES: [&str; 7] = [
+/// Fields of a call that say who asks and what they would pay. They stay at the exit, so the
+/// provider sees the same shape from every client.
+const SENDER_FIELDS: [&str; 8] = [
+    "from",
     "gas",
     "gasPrice",
     "maxFeePerGas",
@@ -1039,29 +1050,32 @@ const CALL_QUANTITIES: [&str; 7] = [
     "type",
 ];
 
-/// The call object of `eth_call` and `eth_estimateGas` for the upstream. A field that would be
-/// left out is refused, because the answer would be to another question.
+/// The call object of `eth_call` and `eth_estimateGas` for the upstream, without
+/// [`SENDER_FIELDS`]. A field the exit does not know is refused, because the answer would be to
+/// another question.
 fn call_object(tx: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let mut known = vec!["from", "to", "data", "input", "value"];
-    known.extend(CALL_QUANTITIES);
+    let mut known = vec!["to", "data", "input", "value", "accessList"];
+    known.extend(SENDER_FIELDS);
     refuse_unknown_fields("call", tx, &known)?;
+    if !is_empty(&tx["accessList"]) {
+        return Err("this exit does not support access lists".into());
+    }
     let text = |name: &str| match &tx[name] {
         serde_json::Value::Null => Ok(None),
         serde_json::Value::String(text) => Ok(Some(text.as_str())),
         _ => Err(format!("'{name}' must be a hex string")),
     };
-    let address = |name: &str| {
-        text(name)?
-            .map(|text| parse_address(text).map_err(|e| format!("Invalid '{name}' address: {e}")))
-            .transpose()
-    };
-    let quantity = |name: &str| {
-        text(name)?
+    let to = text("to")?
+        .map(|text| parse_address(text).map_err(|e| format!("Invalid 'to' address: {e}")))
+        .transpose()?;
+    let value = match tx["value"].as_u64() {
+        Some(number) => Some(U256::from(number)),
+        None => text("value")?
             .map(|text| {
                 U256::from_str_radix(text.trim_start_matches("0x"), 16)
-                    .map_err(|e| format!("Invalid '{name}': {e}"))
+                    .map_err(|e| format!("Invalid 'value': {e}"))
             })
-            .transpose()
+            .transpose()?,
     };
     let data = match (text("data")?, text("input")?) {
         (Some(data), Some(input)) if data != input => {
@@ -1073,22 +1087,7 @@ fn call_object(tx: &serde_json::Value) -> Result<serde_json::Value, String> {
         hex::decode(data.trim_start_matches("0x")).map_err(|e| format!("Invalid calldata hex: {e}"))
     })
     .transpose()?;
-
-    let mut call = legacy_call_object(
-        address("from")?,
-        address("to")?,
-        data.as_deref(),
-        quantity("value")?,
-    );
-    for name in CALL_QUANTITIES {
-        if let Some(value) = quantity(name)? {
-            call[name] = format!("0x{value:x}").into();
-        }
-    }
-    if tx["type"].is_null() && !tx["maxFeePerGas"].is_null() {
-        call["type"] = "0x02".into();
-    }
-    Ok(call)
+    Ok(legacy_call_object(None, to, data.as_deref(), value))
 }
 
 /// Block parameter: a tag, or a hex number re-encoded without leading zeros.
@@ -1787,9 +1786,22 @@ mod golden_tests {
             ),
             (
                 "eth_call",
-                json!([{"to": a, "from": b}]),
-                "/0/from",
-                json!(b),
+                json!([{"to": a, "value": 16}]),
+                "/0/value",
+                json!("0x10"),
+            ),
+            ("eth_call", json!([{"to": a}, 16]), "/1", json!("0x10")),
+            (
+                "eth_call",
+                json!([{"to": a, "accessList": []}, "latest", {}]),
+                "/1",
+                json!("latest"),
+            ),
+            (
+                "eth_getLogs",
+                json!([{"address": a, "fromBlock": "0x10"}]),
+                "/0/fromBlock",
+                json!("0x10"),
             ),
             ("eth_call", json!([{"to": a}, "0x10"]), "/1", json!("0x10")),
             ("eth_getBalance", json!([a, "0x10"]), "/1", json!("0x10")),
@@ -1818,10 +1830,13 @@ mod golden_tests {
         }
         for (method, params) in [
             ("eth_getLogs", json!([{"blockHash": t1}])),
-            ("eth_getLogs", json!([{"fromBlock": "0x1"}])),
+            ("eth_getLogs", json!([{"fromBlock": "earliest"}])),
             ("eth_getLogs", range(json!({"address": {"a": 1}}))),
             ("eth_getLogs", range(json!({"topics": [7]}))),
-            ("eth_call", json!([{"to": a, "accessList": []}])),
+            (
+                "eth_call",
+                json!([{"to": a, "accessList": [{"address": b, "storageKeys": []}]}]),
+            ),
             ("eth_call", json!([{"to": a}, {"blockHash": t1}])),
             (
                 "eth_call",
@@ -1833,6 +1848,38 @@ mod golden_tests {
                 "{params}"
             );
             assert!(requests.lock().expect("requests").is_empty(), "{params}");
+        }
+    }
+
+    /// The provider sees the question of a call, and nothing about who asks or what they would pay.
+    #[tokio::test]
+    async fn a_call_reaches_the_provider_without_its_sender() {
+        let (url, requests) = upstream().await;
+        let handler = RpcHandler::new_simulation(
+            Arc::new(ResponsePacker::new()),
+            nox_core::NoopPublisher::arc(),
+            &url,
+            &crate::config::ChainRpcConfig::default(),
+            MetricsService::new(),
+        )
+        .expect("handler");
+        let (a, b) = (
+            "0xad911ca217c6dc779fce6a6538bdda3071c38e7e",
+            "0x74486dc1ac551e5cd3f4eef80727cc9d50d3abe9",
+        );
+        let bare = json!({"to": a, "data": "0xc0ff", "value": "0x1"});
+        let full = json!({
+            "from": b, "to": a, "data": "0xc0ff", "value": "0x1", "gas": "0x5208",
+            "gasPrice": "0x1", "maxFeePerGas": "0x2", "maxPriorityFeePerGas": "0x1",
+            "nonce": "0x7", "chainId": "0x1", "type": "0x2"
+        });
+        for method in ["eth_call", "eth_estimateGas"] {
+            for call in [&bare, &full] {
+                let _ = handler.execute_rpc(method, json!([call])).await;
+            }
+            let seen = std::mem::take(&mut *requests.lock().expect("requests"));
+            assert_eq!(seen[0]["params"], seen[1]["params"], "{method}");
+            assert_eq!(seen[0]["params"].pointer("/0/value"), Some(&json!("0x1")));
         }
     }
 
