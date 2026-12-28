@@ -424,7 +424,10 @@ impl IReplayProtection for RotationalBloomFilter {
 fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), InfrastructureError> {
     use std::io::Write;
 
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
         InfrastructureError::Database(format!(
             "Failed to create temp file in {}: {e}",
@@ -434,8 +437,10 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), InfrastructureError
 
     tmp.write_all(data)
         .map_err(|e| InfrastructureError::Database(format!("Failed to write bloom data: {e}")))?;
-    tmp.flush()
-        .map_err(|e| InfrastructureError::Database(format!("Failed to flush bloom data: {e}")))?;
+    // On disk before the rename, and the rename too, so a power cut leaves the old file or the new.
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| InfrastructureError::Database(format!("Failed to sync bloom data: {e}")))?;
 
     tmp.persist(path).map_err(|e| {
         InfrastructureError::Database(format!(
@@ -444,6 +449,12 @@ fn atomic_write_file(path: &Path, data: &[u8]) -> Result<(), InfrastructureError
         ))
     })?;
 
+    #[cfg(unix)]
+    std::fs::File::open(parent)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|e| {
+            InfrastructureError::Database(format!("Failed to sync {}: {e}", parent.display()))
+        })?;
     Ok(())
 }
 
